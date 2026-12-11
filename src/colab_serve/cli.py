@@ -18,6 +18,13 @@ from colab_serve.catalog import MODEL_PRESETS
 from colab_serve.colab_driver import ColabCLIBackend
 from colab_serve.config import Settings
 from colab_serve.server import create_app
+from colab_serve.service import (
+    install_service,
+    restart_service,
+    service_logs,
+    service_status,
+    uninstall_service,
+)
 from colab_serve.tier_selector import build_tiers_for_profile, select_tier_for_demand
 
 
@@ -215,6 +222,78 @@ def _cmd_stop(args: argparse.Namespace, settings: Settings) -> int:
     return 0 if stopped_via_api else 1
 
 
+def _collect_serve_args(args: argparse.Namespace) -> list[str]:
+    forwarded: list[str] = []
+    if args.host:
+        forwarded.extend(["--host", args.host])
+    if args.port:
+        forwarded.extend(["--port", str(args.port)])
+    if args.preset:
+        forwarded.extend(["--preset", args.preset])
+    if args.hf_repo:
+        forwarded.extend(["--hf-repo", args.hf_repo])
+    if args.model_id:
+        forwarded.extend(["--model-id", args.model_id])
+    if args.quant:
+        forwarded.extend(["--quant", args.quant])
+    if args.no_reasoning:
+        forwarded.append("--no-reasoning")
+    if args.no_engram_offload:
+        forwarded.append("--no-engram-offload")
+    if args.idle_timeout is not None:
+        forwarded.extend(["--idle-timeout", str(args.idle_timeout)])
+    if args.coalesce is not None:
+        forwarded.extend(["--coalesce", str(args.coalesce)])
+    return forwarded
+
+
+def _cmd_service(args: argparse.Namespace, settings: Settings) -> int:
+    action = args.service_action
+    if action == "install":
+        from pathlib import Path
+
+        serve_args = _collect_serve_args(args)
+        env_file = Path(args.env_file) if args.env_file else None
+        path = install_service(
+            serve_args,
+            colab_binary=settings.colab_binary,
+            env_file=env_file,
+        )
+        print(f"[OK] Installed and started background service: {path}")
+        print("     Zero Colab credits are used while idle; GPUs only start on incoming requests.")
+        return 0
+
+    if action == "uninstall":
+        existed = uninstall_service()
+        if existed:
+            print("[OK] Stopped and removed colab-serve background service.")
+        else:
+            print("[INFO] colab-serve background service was not installed.")
+        return 0
+
+    if action == "restart":
+        code = restart_service()
+        if code == 0:
+            print("[OK] Restarted colab-serve background service.")
+        return code
+
+    if action == "status":
+        code = service_status()
+        url = f"http://{settings.host}:{settings.port}/health"
+        try:
+            resp = httpx.get(url, timeout=2.0)
+            if resp.status_code == 200:
+                print("\nHealth endpoint:", json.dumps(resp.json()))
+        except Exception:
+            pass
+        return code
+
+    if action == "logs":
+        return service_logs(lines=args.lines, follow=args.follow)
+
+    return 1
+
+
 def _add_model_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--preset",
@@ -299,6 +378,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also run `colab stop --all` directly to clean up any orphaned sessions",
     )
 
+    svc_p = sub.add_parser(
+        "service",
+        help="Manage colab-serve as an auto-start background service (Linux systemd / macOS launchd)",
+    )
+    svc_sub = svc_p.add_subparsers(dest="service_action", required=True)
+
+    svc_install = svc_sub.add_parser("install", help="Install and start the background service")
+    svc_install.add_argument("--host", type=str, default=None, help="Bind host (default: 127.0.0.1)")
+    svc_install.add_argument("--port", type=int, default=None, help="Bind port (default: 8000)")
+    _add_model_flags(svc_install)
+    svc_install.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=None,
+        help="Idle seconds before automatically stopping the Colab GPU (default: 600)",
+    )
+    svc_install.add_argument(
+        "--coalesce",
+        type=float,
+        default=None,
+        help="Cold-start burst coalescing window in seconds (default: 2.5)",
+    )
+    svc_install.add_argument(
+        "--env-file",
+        type=str,
+        default=None,
+        help="Optional .env file path for systemd EnvironmentFile",
+    )
+
+    svc_sub.add_parser("uninstall", help="Stop, disable, and remove the background service")
+    svc_sub.add_parser("status", help="Show background service and /health status")
+    svc_sub.add_parser("restart", help="Restart the background service")
+
+    svc_logs = svc_sub.add_parser("logs", help="View background service logs")
+    svc_logs.add_argument("-n", "--lines", type=int, default=50, help="Number of log lines (default: 50)")
+    svc_logs.add_argument("-f", "--follow", action="store_true", help="Follow logs live")
+
     return parser
 
 
@@ -319,6 +435,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_status(settings)
     if args.command == "stop":
         return _cmd_stop(args, settings)
+    if args.command == "service":
+        return _cmd_service(args, settings)
     parser.print_help()
     return 1
 

@@ -136,6 +136,25 @@ OpenAI-uyumlu API artık `http://127.0.0.1:8000/v1` adresinde hazırdır.
 | `gpt-oss-120b` | 117B MoE (5.1B aktif) | ~65 GB | `G4` | `low/medium/high` | `unsloth/gpt-oss-120b-GGUF` |
 | `llama-4-scout` | 109B MoE (17B aktif) | ~60 GB | `G4` | kapalı | `unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF` |
 
+### 5. Bilgisayar Açılışında Otomatik Başlatma (Arka Plan Servisi)
+
+Yerel proxy'nin bilgisayar her açıldığında otomatik başlamasını sağlayabilirsiniz (Linux `systemd --user` & macOS `launchd`) — **boşta dururken sıfır Colab kredisi harcar**:
+
+```bash
+# Arka plan servisi olarak kur ve başlat (--preset, --idle-timeout vb. bayrakları destekler)
+uv run colab-serve service install
+
+# Servis ve /health durumunu kontrol et
+uv run colab-serve service status
+
+# Logları canlı izle
+uv run colab-serve service logs -f
+
+# Servisi yeniden başlat veya kaldır
+uv run colab-serve service restart
+uv run colab-serve service uninstall
+```
+
 ---
 
 ## Harness Entegrasyonu

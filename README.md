@@ -136,6 +136,25 @@ The OpenAI-compatible API is now listening on `http://127.0.0.1:8000/v1`.
 | `gpt-oss-120b` | 117B MoE (5.1B active) | ~65 GB | `G4` | `low/medium/high` | `unsloth/gpt-oss-120b-GGUF` |
 | `llama-4-scout` | 109B MoE (17B active) | ~60 GB | `G4` | off | `unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF` |
 
+### 5. Run Automatically on Boot (Background Service)
+
+Keep the local proxy running in the background across reboots (Linux `systemd --user` & macOS `launchd`) — **zero Colab credits are burned while idle**:
+
+```bash
+# Install & start as a background user service (accepts --preset, --idle-timeout, etc.)
+uv run colab-serve service install
+
+# Check service & /health status
+uv run colab-serve service status
+
+# Follow logs live
+uv run colab-serve service logs -f
+
+# Restart or remove the background service
+uv run colab-serve service restart
+uv run colab-serve service uninstall
+```
+
 ---
 
 ## Harness Configuration
