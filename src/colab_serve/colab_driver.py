@@ -206,6 +206,49 @@ class ColabCLIBackend:
             )
         return proc.returncode or 0, stdout, stderr
 
+    async def _run_colab_streaming(
+        self,
+        args: list[str],
+        *,
+        timeout: float = 900.0,
+    ) -> tuple[int, str]:
+        """Run a colab CLI command while streaming stdout/stderr lines live to logger."""
+        cmd = self._base_cmd() + args
+        logger.debug("Running streaming command: %s", " ".join(cmd))
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        lines: list[str] = []
+
+        async def _consume() -> None:
+            assert proc.stdout is not None
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                lines.append(text)
+                if text:
+                    logger.info("[remote] %s", text)
+                if _is_auth_prompt(text):
+                    proc.kill()
+                    raise AuthRequiredError(
+                        "colab-cli is not authenticated. Run `colab whoami` once interactively in your terminal."
+                    )
+            await proc.wait()
+
+        try:
+            await asyncio.wait_for(_consume(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise ColabDriverError(f"Command timed out after {timeout}s: {' '.join(cmd)}")
+
+        return proc.returncode or 0, "\n".join(lines)
+
     async def check_auth(self) -> AuthInfo:
         try:
             code, stdout, stderr = await self._run_colab(["whoami"], timeout=15.0)
@@ -300,20 +343,32 @@ class ColabCLIBackend:
         if self._settings.hf_token:
             env_vars.append(f"HF_TOKEN={self._settings.hf_token}")
 
-        args = ["exec", "-s", session_name, "--timeout", "0", "-f", str(tmp_path)]
-        for kv in env_vars:
-            args.extend(["--env", kv])
-
+        remote_script = "/content/colab_serve_bootstrap.py"
         try:
-            code, stdout, stderr = await self._run_colab(args, timeout=900.0)
+            up_code, up_out, up_err = await self._run_colab(
+                ["upload", "-s", session_name, str(tmp_path), remote_script],
+                timeout=60.0,
+            )
         finally:
             tmp_path.unlink(missing_ok=True)
 
+        if up_code != 0:
+            detail = (up_err or up_out).strip()[-1500:]
+            raise ColabDriverError(f"Failed to upload bootstrap script (code={up_code}): {detail}")
+
+        ssh_args = ["ssh", "-s", session_name]
+        key_path = self._settings.expanded_ssh_identity
+        if key_path.exists():
+            ssh_args.extend(["-i", str(key_path)])
+        ssh_args.extend(["--", "env", *env_vars, "python3", "-u", remote_script])
+
+        code, output = await self._run_colab_streaming(ssh_args, timeout=900.0)
+
         if code != 0:
-            detail = (stderr or stdout).strip()[-2500:]
+            detail = output.strip()[-2500:]
             raise ColabDriverError(f"Remote bootstrap failed (code={code}):\n{detail}")
 
-        for line in reversed(stdout.splitlines()):
+        for line in reversed(output.splitlines()):
             if line.startswith("BOOTSTRAP_OK:"):
                 payload = json.loads(line[len("BOOTSTRAP_OK:") :])
                 return BootstrapResult(
@@ -333,7 +388,7 @@ class ColabCLIBackend:
                 )
 
         raise ColabDriverError(
-            f"Remote bootstrap exited 0 but did not emit BOOTSTRAP_OK marker.\nOutput:\n{stdout[-2000:]}"
+            f"Remote bootstrap exited 0 but did not emit BOOTSTRAP_OK marker.\nOutput:\n{output[-2000:]}"
         )
 
     async def open_tunnel(

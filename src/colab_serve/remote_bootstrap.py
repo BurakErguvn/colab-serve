@@ -477,6 +477,10 @@ def wait_for_health(proc: subprocess.Popen, port: int, timeout_s: int = 300) -> 
 
 
 def main() -> None:
+    os.environ["PATH"] = (
+        "/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin:"
+        + os.environ.get("PATH", "")
+    )
     hw = detect_hardware()
     log(f"Detected hardware: {hw}")
     parallel, ctx_size, offload_engram = adapt_params_for_vram(
