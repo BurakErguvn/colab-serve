@@ -419,6 +419,8 @@ class ColabCLIBackend:
             "ssh",
             "-N",
             "-o",
+            "BatchMode=yes",
+            "-o",
             "ExitOnForwardFailure=yes",
             "-o",
             "StrictHostKeyChecking=no",
@@ -434,8 +436,8 @@ class ColabCLIBackend:
             f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
         ]
         if key_path.exists():
-            ssh_cmd.extend(["-i", str(key_path)])
-        ssh_cmd.append("colab")
+            ssh_cmd.extend(["-i", str(key_path), "-o", "IdentitiesOnly=yes"])
+        ssh_cmd.append("root@colab-runtime")
 
         logger.info(
             "Opening SSH tunnel 127.0.0.1:%d -> %s:127.0.0.1:%d",
