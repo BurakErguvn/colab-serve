@@ -21,10 +21,15 @@ def test_all_12_presets_build_valid_tiers():
         tiers = build_tiers_for_profile(profile)
         assert len(tiers) >= 1, f"Preset {preset_id} has no eligible tiers"
         for name, cfg in tiers.items():
-            # Fallback tiers must only point to strictly cheaper eligible tiers
+            # Fallback tiers must only point to other physically eligible tiers
             for fb in cfg.fallback_tiers:
                 assert fb in tiers
-                assert tiers[fb].rank < cfg.rank
+                assert fb != name
+
+    # Verify upward fallback on cheapest tier when L4 hits temporary 503 capacity
+    qwen_tiers = build_tiers_for_profile(MODEL_PRESETS["qwen4-35b-a3b"])
+    assert qwen_tiers["L4"].fallback_tiers == ["A100", "G4"]
+    assert qwen_tiers["G4"].fallback_tiers == ["A100", "L4"]
 
 
 def test_qwen4_default_tier_progression():

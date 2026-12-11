@@ -122,6 +122,7 @@ def _is_quota_or_unavailable(text: str) -> bool:
     low = text.lower()
     markers = (
         "400",
+        "503",
         "quota",
         "entitlement",
         "unavailable",

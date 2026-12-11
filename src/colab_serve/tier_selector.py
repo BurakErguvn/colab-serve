@@ -146,11 +146,13 @@ def build_tiers_for_profile(
             "Try a smaller quantization (e.g. --quant IQ3_XS or IQ2_M) or a smaller model."
         )
 
-    # Wire fallback_tiers to cheaper eligible tiers in descending rank order
+    # Wire fallback_tiers: try cheaper eligible tiers first, then next higher eligible tiers
+    # (so temporary 503 capacity shortages on the cheapest tier seamlessly fail over upward)
     result: dict[str, GPUTierConfig] = {}
     for idx, tier in enumerate(eligible):
         cheaper = [t.name for t in reversed(eligible[:idx])]
-        result[tier.name] = tier.model_copy(update={"fallback_tiers": cheaper})
+        higher = [t.name for t in eligible[idx + 1 :]]
+        result[tier.name] = tier.model_copy(update={"fallback_tiers": cheaper + higher})
     return result
 
 
