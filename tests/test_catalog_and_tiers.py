@@ -26,23 +26,39 @@ def test_all_12_presets_build_valid_tiers():
                 assert fb in tiers
                 assert fb != name
 
-    # Verify upward fallback on cheapest tier when L4 hits temporary 503 capacity
+    # Verify upward fallback on cheapest tier when A100 hits temporary 503 capacity
     qwen_tiers = build_tiers_for_profile(MODEL_PRESETS["qwen4-35b-a3b"])
-    assert qwen_tiers["L4"].fallback_tiers == ["A100", "G4"]
-    assert qwen_tiers["G4"].fallback_tiers == ["A100", "L4"]
+    assert list(qwen_tiers.keys()) == ["A100", "G4"]
+    assert qwen_tiers["A100"].fallback_tiers == ["G4"]
+    assert qwen_tiers["G4"].fallback_tiers == ["A100"]
 
 
 def test_qwen4_default_tier_progression():
     settings = Settings(preset="qwen4-35b-a3b")
     tiers = settings.gpu_tiers
-    assert list(tiers.keys()) == ["L4", "A100", "G4"]
+    assert list(tiers.keys()) == ["A100", "G4"]
     assert "T4" not in tiers
+    assert "L4" not in tiers
 
-    assert select_tier_for_demand(tiers, 1, 32768) == "L4"
-    assert select_tier_for_demand(tiers, 2, 65536) == "L4"
+    assert select_tier_for_demand(tiers, 1, 32768) == "A100"
+    assert select_tier_for_demand(tiers, 2, 131072) == "A100"
     assert select_tier_for_demand(tiers, 4, 65536) == "A100"
     assert select_tier_for_demand(tiers, 8, 65536) == "G4"
     assert select_tier_for_demand(tiers, 1, 200_000) == "G4"
+
+
+def test_borderline_l4_models_route_to_a100_first():
+    for preset_id in (
+        "qwen4-35b-a3b",
+        "qwen3.6-35b-a3b",
+        "qwen3-coder-30b",
+        "glm-4.7-flash",
+        "gemma-4-26b-a4b",
+        "gemma-4-31b",
+    ):
+        tiers = build_tiers_for_profile(MODEL_PRESETS[preset_id])
+        assert list(tiers.keys()) == ["A100", "G4"], f"{preset_id} should skip cramped L4"
+        assert tiers["A100"].max_ctx_per_slot >= 131072
 
 
 def test_compact_models_use_t4_and_scale_up():
@@ -90,8 +106,17 @@ def test_gpt_oss_reasoning_efforts_support_medium():
     )
     assert effort == "medium"
     assert upstream["reasoning_effort"] == "medium"
-    # Non-Qwen models should not receive Qwen4-specific presence_penalty injection
-    assert "presence_penalty" not in upstream
+    # Reasoning models receive anti-loop DRY + mild presence_penalty defaults when enabled
+    assert upstream["dry_multiplier"] == 0.8
+    assert upstream["presence_penalty"] == 0.2
+
+    settings_no_antiloop = Settings(preset="gpt-oss-20b", enable_anti_loop=False)
+    upstream_plain, _, _ = normalize_chat_payload(
+        {"model": "gpt-oss-20b", "reasoning_effort": "medium", "messages": [{"role": "user", "content": "hi"}]},
+        settings_no_antiloop,
+    )
+    assert "dry_multiplier" not in upstream_plain
+    assert "presence_penalty" not in upstream_plain
 
 
 def test_custom_unknown_hf_gguf_auto_infers_tiers():
@@ -112,7 +137,7 @@ def test_custom_unknown_hf_gguf_auto_infers_tiers():
     assert "T4" in tiny7.gpu_tiers
     assert select_tier_for_demand(tiny7.gpu_tiers, 1, 32768) == "T4"
 
-    # MoE 30B-A3B custom repo -> skips T4, starts on L4
+    # MoE 30B-A3B custom repo (~17.4 GB) -> skips cramped T4/L4, starts on A100
     moe30 = resolve_model_profile(
         hf_repo="someone/CustomMoE-30B-A3B-GGUF",
         model_id="custom-moe-30b",
@@ -121,7 +146,7 @@ def test_custom_unknown_hf_gguf_auto_infers_tiers():
     assert moe30.is_moe is True
     assert moe30.active_params_b == 3.0
     moe_tiers = build_tiers_for_profile(moe30)
-    assert list(moe_tiers.keys()) == ["L4", "A100", "G4"]
+    assert list(moe_tiers.keys()) == ["A100", "G4"]
 
 
 def test_unknown_preset_raises_helpful_error():

@@ -7,7 +7,11 @@ import json
 import math
 from typing import Any
 
-from colab_serve.catalog import QWEN4_NON_THINKING_SAMPLING, QWEN4_THINKING_SAMPLING
+from colab_serve.catalog import (
+    QWEN4_NON_THINKING_SAMPLING,
+    QWEN4_THINKING_SAMPLING,
+    THINKING_ANTI_LOOP_SAMPLING,
+)
 from colab_serve.config import Settings
 
 DEFAULT_EFFORT_LEVELS: tuple[str, ...] = ("off", "low", "high", "xhigh")
@@ -165,7 +169,20 @@ def normalize_chat_payload(
         upstream["reasoning_effort"] = effort
 
         # Apply profile-specific recommended sampling defaults only when absent
-        defaults = profile.sampling_thinking if thinking_enabled else profile.sampling_non_thinking
+        if thinking_enabled:
+            defaults = dict(profile.sampling_thinking)
+            if settings.enable_anti_loop:
+                for k, v in THINKING_ANTI_LOOP_SAMPLING.items():
+                    defaults.setdefault(k, v)
+            else:
+                for k in THINKING_ANTI_LOOP_SAMPLING:
+                    if k.startswith("dry_"):
+                        defaults.pop(k, None)
+                    elif k == "presence_penalty" and defaults.get(k) == THINKING_ANTI_LOOP_SAMPLING[k]:
+                        defaults[k] = 0.0
+        else:
+            defaults = dict(profile.sampling_non_thinking)
+
         for key, default_val in defaults.items():
             if key not in upstream or upstream[key] is None:
                 upstream[key] = default_val

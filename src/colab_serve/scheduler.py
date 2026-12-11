@@ -557,17 +557,20 @@ class ColabRuntimeManager:
         )
 
     async def _idle_reaper_loop(self) -> None:
-        check_interval = max(0.05, min(5.0, self._settings.idle_timeout_seconds / 4.0))
         while True:
             try:
+                idle_limit = self._settings.idle_timeout_seconds
+                if idle_limit <= 0:
+                    await asyncio.sleep(5.0)
+                    continue
+                check_interval = max(0.05, min(5.0, idle_limit / 4.0))
                 await asyncio.sleep(check_interval)
                 async with self._lock:
                     if (
                         self._state == RuntimeState.READY
                         and self._active is not None
                         and self._in_flight == 0
-                        and (time.monotonic() - self._last_activity)
-                        >= self._settings.idle_timeout_seconds
+                        and (time.monotonic() - self._last_activity) >= idle_limit
                     ):
                         self._state = RuntimeState.STOPPING
                         await self._stop_active_locked(reason="idle_timeout")
@@ -684,7 +687,11 @@ class ColabRuntimeManager:
         idle_elapsed = round(max(0.0, time.monotonic() - self._last_activity), 1)
         idle_remaining = (
             round(max(0.0, self._settings.idle_timeout_seconds - idle_elapsed), 1)
-            if self._state == RuntimeState.READY and self._in_flight == 0
+            if (
+                self._settings.idle_timeout_seconds > 0
+                and self._state == RuntimeState.READY
+                and self._in_flight == 0
+            )
             else None
         )
         active_info = None

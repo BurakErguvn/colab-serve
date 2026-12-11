@@ -45,7 +45,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         http_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
+            timeout=httpx.Timeout(connect=30.0, read=None, write=None, pool=None)
         )
         app.state.settings = cfg
         app.state.manager = manager

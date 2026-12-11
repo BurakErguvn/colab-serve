@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     promote_queue_threshold: int = 4
     drain_timeout_seconds: float = 120.0
     quota_cooldown_seconds: float = 900.0
+    allocation_timeout_seconds: float | None = 180.0
 
     colab_binary: str = "colab"
     colab_auth: Literal["oauth2", "adc"] = "oauth2"
@@ -65,6 +66,7 @@ class Settings(BaseSettings):
     default_quant: str | None = None
     hf_token: str | None = None
     enable_reasoning_controls: bool = True
+    enable_anti_loop: bool = True
     enable_engram_offload: bool = True
     default_reasoning_effort: ReasoningEffort = "high"
     default_context_per_agent: int = 65536

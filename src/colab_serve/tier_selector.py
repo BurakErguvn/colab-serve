@@ -13,6 +13,7 @@ from colab_serve.catalog import (
 from colab_serve.config import GPUTierConfig
 
 MIN_VIABLE_CTX_TOKENS = 16384
+L4_MIN_FREE_VRAM_GB = 6.0
 CTX_GRANULARITY = 8192
 MAX_TOTAL_CTX_POOL = 524288
 MAX_PER_SLOT_CTX = 262144
@@ -60,6 +61,11 @@ def compute_gpu_tier_config(
     activation_headroom_gb = 1.4 if gpu.usable_vram_gb <= 24.0 else 2.2
     free_vram_gb = gpu.usable_vram_gb - vram_for_weights - activation_headroom_gb
 
+    # Skip cramped L4 allocations (tight VRAM headroom or forced CPU table offload)
+    # so research/agentic workloads start on A100+ with full Q4 quality and 128K+ context.
+    if gpu.name == "L4" and (free_vram_gb < L4_MIN_FREE_VRAM_GB or offload_engram_cpu):
+        return None
+
     # Check minimum viable 16K context fit
     min_kv_gb = (MIN_VIABLE_CTX_TOKENS * profile.kv_kb_per_token_q8) / (1024.0 * 1024.0)
     if free_vram_gb < min_kv_gb:
@@ -93,7 +99,7 @@ def compute_gpu_tier_config(
     if gpu.name == "T4":
         tier_slot_cap = 65536
     elif gpu.name == "L4":
-        tier_slot_cap = 65536
+        tier_slot_cap = 131072
     elif gpu.name == "A100":
         tier_slot_cap = 131072
     else:

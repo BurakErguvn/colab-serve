@@ -75,11 +75,19 @@ ORDERED_GPU_SPECS: tuple[GPUHardwareSpec, ...] = tuple(
     sorted(COLAB_GPU_SPECS.values(), key=lambda g: g.rank)
 )
 
+THINKING_ANTI_LOOP_SAMPLING: dict[str, Any] = {
+    "presence_penalty": 0.2,
+    "dry_multiplier": 0.8,
+    "dry_base": 1.75,
+    "dry_allowed_length": 2,
+    "dry_penalty_last_n": 1024,
+}
+
 QWEN4_THINKING_SAMPLING: dict[str, Any] = {
     "temperature": 1.0,
     "top_p": 0.95,
     "top_k": 20,
-    "presence_penalty": 0.0,
+    **THINKING_ANTI_LOOP_SAMPLING,
 }
 
 QWEN4_NON_THINKING_SAMPLING: dict[str, Any] = {

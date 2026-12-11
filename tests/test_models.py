@@ -82,9 +82,36 @@ def test_caller_sampling_overrides_are_preserved():
     assert upstream["temperature"] == 0.2
     assert upstream["top_p"] == 0.5
     assert upstream["top_k"] == 20
-    assert upstream["presence_penalty"] == 0.0
+    assert upstream["presence_penalty"] == 0.2
+    assert upstream["dry_multiplier"] == 0.8
+    assert upstream["dry_base"] == 1.75
+    assert upstream["dry_allowed_length"] == 2
+    assert upstream["dry_penalty_last_n"] == 1024
     assert upstream["chat_template_kwargs"]["preserve_thinking"] is True
     assert "preserve_thinking" not in upstream
+
+
+def test_anti_loop_can_be_disabled_or_overridden():
+    settings_off = Settings(enable_anti_loop=False)
+    upstream_off, _, _ = normalize_chat_payload(
+        {"model": settings_off.model_id, "messages": [{"role": "user", "content": "Hi"}]},
+        settings_off,
+    )
+    assert upstream_off["presence_penalty"] == 0.0
+    assert "dry_multiplier" not in upstream_off
+
+    settings_on = Settings(enable_anti_loop=True)
+    upstream_override, _, _ = normalize_chat_payload(
+        {
+            "model": settings_on.model_id,
+            "presence_penalty": 0.0,
+            "dry_multiplier": 0.0,
+            "messages": [{"role": "user", "content": "Hi"}],
+        },
+        settings_on,
+    )
+    assert upstream_override["presence_penalty"] == 0.0
+    assert upstream_override["dry_multiplier"] == 0.0
 
 
 def test_custom_non_qwen_gguf_without_reasoning_controls():

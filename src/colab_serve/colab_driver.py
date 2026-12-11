@@ -181,7 +181,7 @@ class ColabCLIBackend:
         self,
         args: list[str],
         *,
-        timeout: float = 60.0,
+        timeout: float | None = 60.0,
     ) -> tuple[int, str, str]:
         cmd = self._base_cmd() + args
         logger.debug("Running command: %s", " ".join(cmd))
@@ -192,7 +192,10 @@ class ColabCLIBackend:
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            if timeout is not None and timeout > 0:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            else:
+                stdout_b, stderr_b = await proc.communicate()
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
@@ -211,7 +214,7 @@ class ColabCLIBackend:
         self,
         args: list[str],
         *,
-        timeout: float = 900.0,
+        timeout: float | None = None,
     ) -> tuple[int, str]:
         """Run a colab CLI command while streaming stdout/stderr lines live to logger."""
         cmd = self._base_cmd() + args
@@ -242,7 +245,10 @@ class ColabCLIBackend:
             await proc.wait()
 
         try:
-            await asyncio.wait_for(_consume(), timeout=timeout)
+            if timeout is not None and timeout > 0:
+                await asyncio.wait_for(_consume(), timeout=timeout)
+            else:
+                await _consume()
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
@@ -297,7 +303,9 @@ class ColabCLIBackend:
         if high_mem:
             args.append("--high-mem")
         try:
-            code, stdout, stderr = await self._run_colab(args, timeout=120.0)
+            code, stdout, stderr = await self._run_colab(
+                args, timeout=self._settings.allocation_timeout_seconds
+            )
         except ColabDriverError as exc:
             if "timed out" in str(exc).lower():
                 # Best-effort cleanup in case the backend finished assigning right after our timeout
@@ -372,7 +380,7 @@ class ColabCLIBackend:
             ssh_args.extend(["-i", str(key_path)])
         ssh_args.extend(["--", "env", *env_vars, "python3", "-u", remote_script])
 
-        code, output = await self._run_colab_streaming(ssh_args, timeout=900.0)
+        code, output = await self._run_colab_streaming(ssh_args, timeout=None)
 
         if code != 0:
             detail = output.strip()[-2500:]

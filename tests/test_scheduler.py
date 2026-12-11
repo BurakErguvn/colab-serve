@@ -103,18 +103,18 @@ def _fast_settings(**overrides) -> Settings:
     return Settings(**defaults)
 
 
-async def test_cold_start_single_request_picks_l4():
+async def test_cold_start_single_request_picks_a100():
     backend = FakeRuntimeBackend()
     mgr = ColabRuntimeManager(_fast_settings(), backend)
 
     async with await mgr.acquire(estimated_ctx=16384) as lease:
-        assert lease.tier_name == "L4"
+        assert lease.tier_name == "A100"
         assert mgr.state == RuntimeState.READY
         assert mgr.in_flight == 1
 
     assert mgr.in_flight == 0
     assert len(backend.created) == 1
-    assert backend.created[0][1] == "L4"
+    assert backend.created[0][1] == "A100"
     await mgr.shutdown()
 
 
@@ -150,7 +150,7 @@ async def test_cold_start_8_concurrent_requests_coalesce_to_g4():
 
 async def test_quota_fallback_chain_g4_to_a100_to_l4():
     backend = FakeRuntimeBackend(quota_fail_gpus={"G4", "A100"})
-    mgr = ColabRuntimeManager(_fast_settings(), backend)
+    mgr = ColabRuntimeManager(_fast_settings(preset="devstral-small"), backend)
 
     async with await mgr.acquire(estimated_ctx=200_000) as lease:
         assert lease.tier_name == "L4"
@@ -160,9 +160,23 @@ async def test_quota_fallback_chain_g4_to_a100_to_l4():
     await mgr.shutdown()
 
 
+async def test_qwen4_a100_quota_falls_back_upward_to_g4():
+    backend = FakeRuntimeBackend(quota_fail_gpus={"A100"})
+    mgr = ColabRuntimeManager(_fast_settings(preset="qwen4-35b-a3b"), backend)
+
+    async with await mgr.acquire(estimated_ctx=65536) as lease:
+        assert lease.tier_name == "G4"
+
+    assert len(backend.created) == 1
+    assert backend.created[0][1] == "G4"
+    await mgr.shutdown()
+
+
 async def test_warm_l4_promotes_on_burst_after_draining():
     backend = FakeRuntimeBackend()
-    mgr = ColabRuntimeManager(_fast_settings(promote_queue_threshold=3), backend)
+    mgr = ColabRuntimeManager(
+        _fast_settings(preset="devstral-small", promote_queue_threshold=3), backend
+    )
 
     lease1 = await mgr.acquire(estimated_ctx=16384)
     lease2 = await mgr.acquire(estimated_ctx=16384)
@@ -229,7 +243,9 @@ async def test_prewarm_waits_for_inflight_cold_start_without_duplicate_provision
         await orig_create(session_name, gpu, high_mem)
 
     backend.create_session = slow_create  # type: ignore[method-assign]
-    mgr = ColabRuntimeManager(_fast_settings(burst_coalesce_seconds=0.02), backend)
+    mgr = ColabRuntimeManager(
+        _fast_settings(preset="devstral-small", burst_coalesce_seconds=0.02), backend
+    )
 
     acquire_task = asyncio.create_task(mgr.acquire(estimated_ctx=16384))
     await asyncio.sleep(0.04)  # now in STARTING
@@ -247,7 +263,7 @@ async def test_prewarm_waits_for_inflight_cold_start_without_duplicate_provision
 
 async def test_prewarm_respects_inflight_requests_by_promoting_instead_of_killing():
     backend = FakeRuntimeBackend()
-    mgr = ColabRuntimeManager(_fast_settings(), backend)
+    mgr = ColabRuntimeManager(_fast_settings(preset="devstral-small"), backend)
 
     lease = await mgr.acquire(estimated_ctx=16384)
     assert lease.tier_name == "L4"
@@ -268,7 +284,7 @@ async def test_prewarm_respects_inflight_requests_by_promoting_instead_of_killin
 async def test_promotion_aborts_cleanly_on_drain_timeout_without_killing_active_session():
     backend = FakeRuntimeBackend()
     mgr = ColabRuntimeManager(
-        _fast_settings(promote_queue_threshold=3, drain_timeout_seconds=0.08),
+        _fast_settings(preset="devstral-small", promote_queue_threshold=3, drain_timeout_seconds=0.08),
         backend,
     )
 

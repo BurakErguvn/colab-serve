@@ -505,11 +505,11 @@ def stop_existing_server() -> None:
     time.sleep(0.5)
 
 
-def wait_for_health(proc: subprocess.Popen, port: int, timeout_s: int = 300) -> float:
+def wait_for_health(proc: subprocess.Popen, port: int, timeout_s: int | None = None) -> float:
     t0 = time.time()
     url = f"http://127.0.0.1:{port}/health"
-    deadline = t0 + timeout_s
-    while time.time() < deadline:
+    deadline = (t0 + timeout_s) if (timeout_s is not None and timeout_s > 0) else None
+    while deadline is None or time.time() < deadline:
         if proc.poll() is not None:
             tail = LOG_PATH.read_text(errors="replace")[-3000:] if LOG_PATH.exists() else ""
             raise RuntimeError(f"llama-server exited early (code={proc.returncode}). Log tail:\n{tail}")
@@ -577,7 +577,7 @@ def main() -> None:
         env=env,
         start_new_session=True,
     )
-    load_sec = wait_for_health(proc, REMOTE_PORT, timeout_s=300)
+    load_sec = wait_for_health(proc, REMOTE_PORT, timeout_s=None)
 
     summary = {
         "gpu_name": hw["gpu_name"],
