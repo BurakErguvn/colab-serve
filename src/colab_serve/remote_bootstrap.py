@@ -205,7 +205,7 @@ from pathlib import Path
 HF_REPO = os.environ.get("HF_REPO", "unsloth/Qwen4-35B-A3B-GGUF")
 QUANT = os.environ.get("QUANT", "UD-IQ4_XS")
 ALIAS = os.environ.get("MODEL_ALIAS", "Qwen4-35B-A3B")
-REMOTE_PORT = int(os.environ.get("REMOTE_PORT", "8080"))
+REMOTE_PORT = int(os.environ.get("REMOTE_PORT", "18080"))
 REQ_PARALLEL = int(os.environ.get("PARALLEL_SLOTS", "2"))
 REQ_CTX = int(os.environ.get("TOTAL_CTX", "131072"))
 ENABLE_ENGRAM_OFFLOAD = os.environ.get("ENABLE_ENGRAM_OFFLOAD", "1") == "1"
@@ -379,17 +379,16 @@ def ensure_llama_server(cuda_major) -> Path:
 def ensure_hf_packages() -> None:
     try:
         import huggingface_hub  # noqa: F401
-        import hf_transfer  # noqa: F401
         return
     except ImportError:
         pass
 
-    log("Installing huggingface_hub and hf_transfer...")
+    log("Installing huggingface_hub...")
     uv_bin = shutil.which("uv")
     if uv_bin:
-        cmd = [uv_bin, "pip", "install", "--system", "-q", "huggingface_hub", "hf_transfer"]
+        cmd = [uv_bin, "pip", "install", "--system", "-q", "huggingface_hub"]
     else:
-        cmd = [sys.executable, "-m", "pip", "install", "-q", "huggingface_hub", "hf_transfer"]
+        cmd = [sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"]
     subprocess.run(cmd, check=True)
 
 
@@ -419,7 +418,7 @@ def pick_entrypoint_gguf(local_files: list) -> str:
 
 
 def download_model() -> tuple[str, float]:
-    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
     ensure_hf_packages()
     from huggingface_hub import HfApi, snapshot_download
 

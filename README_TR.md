@@ -20,7 +20,7 @@ flowchart LR
     P --> S["İç Otomatik Ölçekleyici\n(Burst Toplama · GPU Seçimi · Terfi · 10 dk Idle Kapanma)"]
     S -->|"colab new / exec / stop\nssh --proxy-mode tüneli"| VM["Google Colab GPU VM\n(L4 · A100 · G4)"]
     HF["Hugging Face Hub\n(hf_transfer ile GGUF)"] -->|"~1-2 dk taze indirme\nyerel NVMe SSD'ye"| VM
-    VM -->|"127.0.0.1:8080\nllama-server"| P
+    VM -->|"127.0.0.1:18080\nllama-server"| P
 ```
 
 OpenCode, Pi veya orkestratörünüz arka planda `L4`, `A100` ya da `G4` çalıştığını hiç bilmez. Karşısında standart bir OpenAI endpoint'i (`http://127.0.0.1:8000/v1`), **düşünme gücü (`reasoning_effort`)** ve **context window** görür; GPU seçimi, tünel, terfi ve kapanma tamamen `colab-serve` içinde otomatik yürütülür.
@@ -40,7 +40,7 @@ OpenCode, Pi veya orkestratörünüz arka planda `L4`, `A100` ya da `G4` çalı�
     | `6+` | `> 128K` | **G4 (96 GB RTX PRO 6000)** | `UD-Q4_K_M` | `8 slot / 512K` (Engram VRAM'de) |
   - **Otomatik kota fallback'i:** `G4 → A100 → L4` (kota doluysa bekleme süresiyle alt karta düşer).
   - **Sıcak oturumda otomatik terfi (Drain & Promote):** `L4` açıkken ani çoklu agent yükü veya büyük prompt gelirse yeni istekleri kuyrukta tutar, mevcut isteği tamamlayıp `A100`/`G4`'e geçer.
-- **VPS / FRP / Caddy Yok:** Resmi `google-colab-cli`'nin `colab ssh --proxy-mode` özelliğini OpenSSH `ProxyCommand` olarak kullanır ve uzak `127.0.0.1:8080` portunu doğrudan yerel `127.0.0.1:18080` portuna tüneller.
+- **VPS / FRP / Caddy Yok:** Resmi `google-colab-cli`'nin `colab ssh --proxy-mode` özelliğini OpenSSH `ProxyCommand` olarak kullanır ve uzak `127.0.0.1:18080` portunu doğrudan yerel `127.0.0.1:18080` portuna tüneller.
 - **Hızlı Soğuk Başlatma:** `ggml-org/llama.cpp` GitHub Release'lerinden hazır Ubuntu CUDA binary'sini ve Hugging Face Hub'dan `hf_transfer` ile GGUF dosyalarını doğrudan Colab yerel NVMe SSD'sine indirir (~1.5–3 dk; yavaş Google Drive FUSE darboğazı yok).
 - **Yerleşik Düşünme Gücü Ayarı (`Qwen4-35B-A3B`):** `reasoning_effort` (`off`/`none`, `low`, `high`, `xhigh`), `preserve_thinking`, opsiyonel model alias'ları (`qwen4-35b-a3b:low`, `:high`, `:xhigh`, `:off`) ve istemci elle ezmediyse Qwen4'ün resmi sampling parametrelerini otomatik uygular.
 - **Herhangi Bir GGUF Modeli:** CLI bayrakları veya `.env` ile Llama, DeepSeek, Gemma, Mistral ya da Qwen3/4 GGUF modellerini tek komutla çalıştırabilirsiniz.

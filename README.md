@@ -20,7 +20,7 @@ flowchart LR
     P --> S["Internal Auto-Scaler\n(Coalesce · Tiering · Promote · 10m Idle Reaper)"]
     S -->|"colab new / exec / stop\nssh --proxy-mode tunnel"| VM["Google Colab GPU VM\n(L4 · A100 · G4)"]
     HF["Hugging Face Hub\n(GGUF via hf_transfer)"] -->|"~1-2 min fresh pull\nto local NVMe"| VM
-    VM -->|"127.0.0.1:8080\nllama-server"| P
+    VM -->|"127.0.0.1:18080\nllama-server"| P
 ```
 
 Your coding harness never needs to know whether `L4`, `A100`, or `G4` is running underneath. It talks to a single standard OpenAI endpoint (`http://127.0.0.1:8000/v1`), chooses its **reasoning effort** and **context size**, and `colab-serve` transparently handles GPU allocation, scaling, tunneling, and idle teardown.
@@ -40,7 +40,7 @@ Your coding harness never needs to know whether `L4`, `A100`, or `G4` is running
     | `6+` | `> 128K` | **G4 (96 GB RTX PRO 6000)** | `UD-Q4_K_M` | `8 slots / 512K` (Engram in VRAM) |
   - **Automatic quota fallback:** `G4 → A100 → L4` with cooldown when a GPU tier is unavailable on your subscription.
   - **Warm-session auto-promotion (Drain & Promote):** If an `L4` session is warm and a burst or oversized prompt arrives, `colab-serve` queues the burst, drains in-flight requests, stops `L4`, and promotes to `A100`/`G4`.
-- **Zero VPS / FRP / Caddy:** Uses official `google-colab-cli`'s `colab ssh --proxy-mode` as an OpenSSH `ProxyCommand` to forward remote `127.0.0.1:8080` directly to local `127.0.0.1:18080`.
+- **Zero VPS / FRP / Caddy:** Uses official `google-colab-cli`'s `colab ssh --proxy-mode` as an OpenSSH `ProxyCommand` to forward remote `127.0.0.1:18080` directly to local `127.0.0.1:18080`.
 - **Fast Cold Start via Hugging Face + Prebuilt CUDA `llama-server`:** Pulls the matching Ubuntu CUDA release tarball from `ggml-org/llama.cpp` and downloads GGUF shards straight to Colab's local NVMe SSD using `hf_transfer` (~1.5–3 min total cold start, avoiding slow Google Drive FUSE random I/O).
 - **First-Class Reasoning Controls (`Qwen4-35B-A3B`):** Supports `reasoning_effort` (`off`/`none`, `low`, `high`, `xhigh`), `preserve_thinking`, convenience model aliases (`qwen4-35b-a3b:low`, `:high`, `:xhigh`, `:off`), and automatic Qwen4 sampling defaults when not overridden by the client.
 - **Any Hugging Face GGUF Model:** Swap to Llama, DeepSeek, Gemma, Mistral, or Qwen3/4 via CLI flags or `.env`.

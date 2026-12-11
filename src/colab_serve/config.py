@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     colab_config_path: str | None = None
     session_prefix: str = "cserve"
     ssh_identity_path: str = "~/.ssh/id_ed25519"
-    remote_port: int = 8080
+    remote_port: int = 18080
     local_tunnel_port: int = 18080
 
     # Preset or custom Hugging Face GGUF settings (default preset: qwen4-35b-a3b)
