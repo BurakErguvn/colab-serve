@@ -263,3 +263,36 @@ async def test_prewarm_respects_inflight_requests_by_promoting_instead_of_killin
     assert status["active_session"]["tier"] == "A100"
     assert len(backend.stopped) == 1
     await mgr.shutdown()
+
+
+async def test_promotion_aborts_cleanly_on_drain_timeout_without_killing_active_session():
+    backend = FakeRuntimeBackend()
+    mgr = ColabRuntimeManager(
+        _fast_settings(promote_queue_threshold=3, drain_timeout_seconds=0.08),
+        backend,
+    )
+
+    lease1 = await mgr.acquire(estimated_ctx=16384)
+    lease2 = await mgr.acquire(estimated_ctx=16384)
+    assert lease1.tier_name == "L4"
+    assert lease2.tier_name == "L4"
+
+    async def third_agent():
+        async with await mgr.acquire(estimated_ctx=16384) as lease:
+            return lease.tier_name
+
+    task3 = asyncio.create_task(third_agent())
+    await asyncio.sleep(0.03)
+    assert mgr.state == RuntimeState.PROMOTING
+
+    # Keep leases held past drain_timeout_seconds; promotion must abort cleanly
+    tier3 = await task3
+    assert tier3 == "L4"
+    assert mgr.state == RuntimeState.READY
+    assert len(backend.stopped) == 0
+    assert mgr.active_session is not None
+    assert mgr.active_session.tier.name == "L4"
+
+    await lease1.release()
+    await lease2.release()
+    await mgr.shutdown()

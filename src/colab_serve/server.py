@@ -128,6 +128,8 @@ def create_app(
                 async for chunk in upstream_resp.aiter_raw():
                     if chunk:
                         yield chunk
+            except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
+                logger.warning("Upstream stream closed prematurely: %s", exc)
             finally:
                 await upstream_cm.__aexit__(None, None, None)
                 await lease.release()

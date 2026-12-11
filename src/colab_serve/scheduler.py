@@ -127,6 +127,7 @@ class ColabRuntimeManager:
         self._transition_task: asyncio.Task[None] | None = None
         self._reaper_task: asyncio.Task[None] | None = None
         self._generation: int = 0
+        self._promotion_backoff_until: float = 0.0
 
         self._quota_blocked_until: dict[str, float] = {}
         self._history: list[SessionHistoryEntry] = []
@@ -199,9 +200,13 @@ class ColabRuntimeManager:
         desired_by_demand = self.select_tier_name(total_demand, estimated_ctx)
 
         needs_ctx = estimated_ctx > active.effective_max_ctx_per_slot
-        needs_slots = total_demand > active.bootstrap.parallel_slots or (
-            active.tier.name == "L4" and total_demand >= self._settings.promote_queue_threshold
-        )
+        if active.tier.name == "L4":
+            needs_slots = total_demand >= self._settings.promote_queue_threshold
+        else:
+            needs_slots = total_demand > active.bootstrap.parallel_slots
+
+        if needs_slots and not needs_ctx and time.monotonic() < self._promotion_backoff_until:
+            return None
 
         if not (needs_ctx or needs_slots):
             return None
@@ -372,14 +377,37 @@ class ColabRuntimeManager:
                     timeout=self._settings.drain_timeout_seconds,
                 )
             except asyncio.TimeoutError:
-                logger.warning(
-                    "Drain timed out after %.1fs with %d in-flight; proceeding with promotion.",
-                    self._settings.drain_timeout_seconds,
-                    self._in_flight,
-                )
+                async with self._lock:
+                    if (
+                        gen == self._generation
+                        and self._active is not None
+                        and self._in_flight > 0
+                    ):
+                        logger.warning(
+                            "Drain timed out after %.1fs with %d in-flight; aborting promotion "
+                            "to %s and keeping %s active.",
+                            self._settings.drain_timeout_seconds,
+                            self._in_flight,
+                            initial_target,
+                            self._active.session_name,
+                        )
+                        self._promotion_backoff_until = (
+                            time.monotonic() + self._settings.drain_timeout_seconds
+                        )
+                        self._state = RuntimeState.READY
+                        self._last_activity = time.monotonic()
+                        self._wake_all_waiters_locked(error=None)
+                        return
 
             async with self._lock:
                 if gen != self._generation:
+                    return
+                if self._in_flight > 0 and self._active is not None:
+                    self._promotion_backoff_until = (
+                        time.monotonic() + self._settings.drain_timeout_seconds
+                    )
+                    self._state = RuntimeState.READY
+                    self._wake_all_waiters_locked(error=None)
                     return
                 await self._stop_active_locked(reason=f"promote_to_{initial_target}")
                 count = max(1, len(self._waiters))

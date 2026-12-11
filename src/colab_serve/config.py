@@ -46,9 +46,9 @@ class Settings(BaseSettings):
 
     idle_timeout_seconds: float = 600.0
     burst_coalesce_seconds: float = 2.5
-    promote_queue_threshold: int = 3
+    promote_queue_threshold: int = 4
     drain_timeout_seconds: float = 120.0
-    quota_cooldown_seconds: float = 300.0
+    quota_cooldown_seconds: float = 900.0
 
     colab_binary: str = "colab"
     colab_auth: Literal["oauth2", "adc"] = "oauth2"
