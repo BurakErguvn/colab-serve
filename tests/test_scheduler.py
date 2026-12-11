@@ -218,3 +218,48 @@ async def test_bootstrap_failure_cleans_up_orphaned_session():
     assert len(backend.created) == 1
     assert backend.stopped == [backend.created[0][0]]
     await mgr.shutdown()
+
+
+async def test_prewarm_waits_for_inflight_cold_start_without_duplicate_provision():
+    backend = FakeRuntimeBackend()
+    orig_create = backend.create_session
+
+    async def slow_create(session_name: str, gpu: str, high_mem: bool) -> None:
+        await asyncio.sleep(0.08)
+        await orig_create(session_name, gpu, high_mem)
+
+    backend.create_session = slow_create  # type: ignore[method-assign]
+    mgr = ColabRuntimeManager(_fast_settings(burst_coalesce_seconds=0.02), backend)
+
+    acquire_task = asyncio.create_task(mgr.acquire(estimated_ctx=16384))
+    await asyncio.sleep(0.04)  # now in STARTING
+    assert mgr.state == RuntimeState.STARTING
+
+    prewarm_task = asyncio.create_task(mgr.prewarm(agents=1, context=16384))
+    lease, status = await asyncio.gather(acquire_task, prewarm_task)
+
+    assert lease.tier_name == "L4"
+    assert status["state"] == "ready"
+    assert len(backend.created) == 1
+    await lease.release()
+    await mgr.shutdown()
+
+
+async def test_prewarm_respects_inflight_requests_by_promoting_instead_of_killing():
+    backend = FakeRuntimeBackend()
+    mgr = ColabRuntimeManager(_fast_settings(), backend)
+
+    lease = await mgr.acquire(estimated_ctx=16384)
+    assert lease.tier_name == "L4"
+
+    prewarm_task = asyncio.create_task(mgr.prewarm(agents=4, context=32768))
+    await asyncio.sleep(0.03)
+    assert mgr.state == RuntimeState.PROMOTING
+    assert len(backend.stopped) == 0  # did not kill L4 while lease is in flight
+
+    await lease.release()
+    status = await prewarm_task
+    assert status["state"] == "ready"
+    assert status["active_session"]["tier"] == "A100"
+    assert len(backend.stopped) == 1
+    await mgr.shutdown()

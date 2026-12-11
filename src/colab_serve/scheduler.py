@@ -126,6 +126,7 @@ class ColabRuntimeManager:
 
         self._transition_task: asyncio.Task[None] | None = None
         self._reaper_task: asyncio.Task[None] | None = None
+        self._generation: int = 0
 
         self._quota_blocked_until: dict[str, float] = {}
         self._history: list[SessionHistoryEntry] = []
@@ -219,8 +220,10 @@ class ColabRuntimeManager:
                         waiter = _Waiter(estimated_ctx=estimated_ctx)
                         self._waiters.append(waiter)
                         self._state = RuntimeState.PROMOTING
+                        self._generation += 1
+                        gen = self._generation
                         self._transition_task = asyncio.create_task(
-                            self._run_drain_and_promote(promote_target),
+                            self._run_drain_and_promote(promote_target, gen),
                             name="colab-serve-promote",
                         )
                     else:
@@ -254,8 +257,10 @@ class ColabRuntimeManager:
                     # Short-circuit coalescing immediately if already at highest eligible tier
                     if self.select_tier_name(len(self._waiters), estimated_ctx) == highest_tier:
                         self._coalesce_early_event.set()
+                    self._generation += 1
+                    gen = self._generation
                     self._transition_task = asyncio.create_task(
-                        self._run_coalesce_and_start(),
+                        self._run_coalesce_and_start(gen),
                         name="colab-serve-coalesce-start",
                     )
 
@@ -292,7 +297,21 @@ class ColabRuntimeManager:
             waiter.event.set()
         self._waiters.clear()
 
-    async def _run_coalesce_and_start(self) -> None:
+    async def _cleanup_stray_session(self, session: ActiveSession) -> None:
+        logger.warning(
+            "Cleaning up superseded session %s after generation change.",
+            session.session_name,
+        )
+        try:
+            await session.tunnel.close()
+        except Exception as exc:
+            logger.warning("Failed to close superseded tunnel %s: %s", session.session_name, exc)
+        try:
+            await self._backend.stop_session(session.session_name)
+        except Exception as exc:
+            logger.warning("Failed to stop superseded session %s: %s", session.session_name, exc)
+
+    async def _run_coalesce_and_start(self, gen: int) -> None:
         try:
             if self._settings.burst_coalesce_seconds > 0:
                 try:
@@ -304,7 +323,7 @@ class ColabRuntimeManager:
                     pass
 
             async with self._lock:
-                if self._state != RuntimeState.COALESCING:
+                if gen != self._generation or self._state != RuntimeState.COALESCING:
                     return
                 count = max(1, len(self._waiters))
                 max_ctx = max((w.estimated_ctx for w in self._waiters), default=8192)
@@ -319,19 +338,28 @@ class ColabRuntimeManager:
             )
             session = await self._provision_with_fallback(desired_tier)
 
+            superseded = False
             async with self._lock:
-                self._active = session
-                self._state = RuntimeState.READY
-                self._last_activity = time.monotonic()
-                self._wake_all_waiters_locked(error=None)
+                if gen != self._generation:
+                    superseded = True
+                else:
+                    self._active = session
+                    self._state = RuntimeState.READY
+                    self._last_activity = time.monotonic()
+                    self._wake_all_waiters_locked(error=None)
+            if superseded:
+                await self._cleanup_stray_session(session)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             logger.exception("Cold-start provisioning failed: %s", exc)
             async with self._lock:
-                self._active = None
-                self._state = RuntimeState.STOPPED
-                self._wake_all_waiters_locked(error=exc)
+                if gen == self._generation:
+                    self._active = None
+                    self._state = RuntimeState.STOPPED
+                    self._wake_all_waiters_locked(error=exc)
 
-    async def _run_drain_and_promote(self, initial_target: str) -> None:
+    async def _run_drain_and_promote(self, initial_target: str, gen: int) -> None:
         try:
             logger.info(
                 "Promoting runtime to %s; waiting for %d in-flight request(s) to drain...",
@@ -351,6 +379,8 @@ class ColabRuntimeManager:
                 )
 
             async with self._lock:
+                if gen != self._generation:
+                    return
                 await self._stop_active_locked(reason=f"promote_to_{initial_target}")
                 count = max(1, len(self._waiters))
                 max_ctx = max((w.estimated_ctx for w in self._waiters), default=8192)
@@ -364,17 +394,26 @@ class ColabRuntimeManager:
 
             session = await self._provision_with_fallback(target)
 
+            superseded = False
             async with self._lock:
-                self._active = session
-                self._state = RuntimeState.READY
-                self._last_activity = time.monotonic()
-                self._wake_all_waiters_locked(error=None)
+                if gen != self._generation:
+                    superseded = True
+                else:
+                    self._active = session
+                    self._state = RuntimeState.READY
+                    self._last_activity = time.monotonic()
+                    self._wake_all_waiters_locked(error=None)
+            if superseded:
+                await self._cleanup_stray_session(session)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             logger.exception("Promotion failed: %s", exc)
             async with self._lock:
-                self._active = None
-                self._state = RuntimeState.STOPPED
-                self._wake_all_waiters_locked(error=exc)
+                if gen == self._generation:
+                    self._active = None
+                    self._state = RuntimeState.STOPPED
+                    self._wake_all_waiters_locked(error=exc)
 
     async def _provision_with_fallback(self, desired_tier_name: str) -> ActiveSession:
         tier_cfg = self._settings.gpu_tiers[desired_tier_name]
@@ -514,31 +553,81 @@ class ColabRuntimeManager:
     async def prewarm(self, agents: int = 1, context: int = 65536) -> dict[str, Any]:
         """Optional pre-warm endpoint for orchestrators that know load ahead of time."""
         target_tier = self.select_tier_name(max(1, agents), max(1024, context))
-        async with self._lock:
-            if self._state == RuntimeState.READY and self._active is not None:
-                if TIER_RANK.get(self._active.tier.name, 0) >= TIER_RANK.get(target_tier, 0):
-                    self._last_activity = time.monotonic()
-                    return self.get_status()
-                await self._stop_active_locked(reason=f"prewarm_{target_tier}")
-            self._state = RuntimeState.STARTING
+        gen: int | None = None
 
+        while True:
+            waiter: _Waiter | None = None
+            async with self._lock:
+                if self._state == RuntimeState.READY and self._active is not None:
+                    if TIER_RANK.get(self._active.tier.name, 0) >= TIER_RANK.get(target_tier, 0):
+                        self._last_activity = time.monotonic()
+                        return self.get_status()
+                    if self._in_flight > 0:
+                        waiter = _Waiter(estimated_ctx=max(1024, context))
+                        self._waiters.append(waiter)
+                        self._state = RuntimeState.PROMOTING
+                        self._generation += 1
+                        promote_gen = self._generation
+                        self._transition_task = asyncio.create_task(
+                            self._run_drain_and_promote(target_tier, promote_gen),
+                            name="colab-serve-prewarm-promote",
+                        )
+                    else:
+                        await self._stop_active_locked(reason=f"prewarm_{target_tier}")
+                        self._generation += 1
+                        gen = self._generation
+                        self._state = RuntimeState.STARTING
+                        break
+                elif self._state in {
+                    RuntimeState.COALESCING,
+                    RuntimeState.STARTING,
+                    RuntimeState.PROMOTING,
+                    RuntimeState.STOPPING,
+                }:
+                    waiter = _Waiter(estimated_ctx=max(1024, context))
+                    self._waiters.append(waiter)
+                else:
+                    self._generation += 1
+                    gen = self._generation
+                    self._state = RuntimeState.STARTING
+                    break
+
+            assert waiter is not None
+            await waiter.event.wait()
+            if waiter.error is not None:
+                raise waiter.error
+
+        assert gen is not None
         try:
             session = await self._provision_with_fallback(target_tier)
-        except Exception:
+        except Exception as exc:
             async with self._lock:
-                self._state = RuntimeState.STOPPED
-                self._wake_all_waiters_locked(error=None)
+                if gen == self._generation:
+                    self._state = RuntimeState.STOPPED
+                    self._wake_all_waiters_locked(error=exc)
             raise
 
+        superseded = False
         async with self._lock:
-            self._active = session
-            self._state = RuntimeState.READY
-            self._last_activity = time.monotonic()
-            self._wake_all_waiters_locked(error=None)
-            return self.get_status()
+            if gen != self._generation:
+                superseded = True
+            else:
+                self._active = session
+                self._state = RuntimeState.READY
+                self._last_activity = time.monotonic()
+                self._wake_all_waiters_locked(error=None)
+                status = self.get_status()
+        if superseded:
+            await self._cleanup_stray_session(session)
+            async with self._lock:
+                return self.get_status()
+        return status
 
     async def shutdown(self, reason: str = "manual_shutdown") -> None:
         """Stop background tasks and tear down any active Colab session immediately."""
+        async with self._lock:
+            self._generation += 1
+
         if self._reaper_task is not None and not self._reaper_task.done():
             self._reaper_task.cancel()
             try:
