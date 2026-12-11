@@ -296,7 +296,14 @@ class ColabCLIBackend:
         args = ["new", "-s", session_name, "--gpu", gpu]
         if high_mem:
             args.append("--high-mem")
-        code, stdout, stderr = await self._run_colab(args, timeout=120.0)
+        try:
+            code, stdout, stderr = await self._run_colab(args, timeout=75.0)
+        except ColabDriverError as exc:
+            if "timed out" in str(exc).lower():
+                raise QuotaUnavailableError(
+                    f"Timed out allocating GPU {gpu} (high_mem={high_mem}): {exc}"
+                ) from exc
+            raise
         if code != 0:
             detail = (stderr or stdout).strip()
             if _is_quota_or_unavailable(detail):
