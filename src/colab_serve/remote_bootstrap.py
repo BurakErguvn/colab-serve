@@ -42,7 +42,7 @@ def adapt_params_for_vram(
 
 
 def select_cuda_asset_url(assets: list[dict[str, Any]], cuda_major: int | None) -> tuple[str, str]:
-    """Select the best Ubuntu x64 CUDA tarball from a GitHub release's assets list."""
+    """Select the best Ubuntu x64 CUDA llama-server tarball from a GitHub release's assets list."""
     candidates: list[tuple[int, str, str]] = []
     for asset in assets:
         name = str(asset.get("name", ""))
@@ -50,6 +50,8 @@ def select_cuda_asset_url(assets: list[dict[str, Any]], cuda_major: int | None) 
         if not name or not url:
             continue
         low = name.lower()
+        if not low.startswith("llama-") or low.startswith("cudart-"):
+            continue
         if "ubuntu" not in low or "cuda" not in low or "x64" not in low:
             continue
         if not (low.endswith(".tar.gz") or low.endswith(".tgz")):
@@ -67,6 +69,20 @@ def select_cuda_asset_url(assets: list[dict[str, Any]], cuda_major: int | None) 
     candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
     _, best_name, best_url = candidates[0]
     return best_name, best_url
+
+
+def select_matching_cudart_asset_url(
+    assets: list[dict[str, Any]],
+    main_asset_name: str,
+) -> tuple[str, str] | None:
+    """Find the paired `cudart-llama-...` tarball matching `main_asset_name`, if present."""
+    expected = f"cudart-{main_asset_name}".lower()
+    for asset in assets:
+        name = str(asset.get("name", ""))
+        url = str(asset.get("browser_download_url", ""))
+        if name.lower() == expected and url:
+            return name, url
+    return None
 
 
 def select_gguf_files(repo_files: list[str], quant: str) -> list[str]:
@@ -274,6 +290,8 @@ def select_cuda_asset_url(assets: list, cuda_major):
         if not name or not url:
             continue
         low = name.lower()
+        if not low.startswith("llama-") or low.startswith("cudart-"):
+            continue
         if "ubuntu" not in low or "cuda" not in low or "x64" not in low:
             continue
         if not (low.endswith(".tar.gz") or low.endswith(".tgz")):
@@ -283,9 +301,19 @@ def select_cuda_asset_url(assets: list, cuda_major):
         score = 1000 if (cuda_major is not None and asset_major == cuda_major) else asset_major
         candidates.append((score, name, url))
     if not candidates:
-        raise RuntimeError("No Ubuntu x64 CUDA tarball found in ggml-org/llama.cpp latest release.")
+        return None
     candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
     return candidates[0][1], candidates[0][2]
+
+
+def select_matching_cudart_asset_url(assets: list, main_asset_name: str):
+    expected = f"cudart-{main_asset_name}".lower()
+    for asset in assets:
+        name = str(asset.get("name", ""))
+        url = str(asset.get("browser_download_url", ""))
+        if name.lower() == expected and url:
+            return name, url
+    return None
 
 
 def find_llama_server(root: Path):
@@ -296,30 +324,51 @@ def find_llama_server(root: Path):
     return None
 
 
+def _download_and_extract(name: str, url: str, dest: Path) -> None:
+    log(f"Downloading {name} ...")
+    dest.mkdir(parents=True, exist_ok=True)
+    tarball_path = dest / name
+    urllib.request.urlretrieve(url, tarball_path)
+    log(f"Extracting {name} ...")
+    with tarfile.open(tarball_path, "r:gz") as tf:
+        tf.extractall(dest)
+    tarball_path.unlink(missing_ok=True)
+
+
 def ensure_llama_server(cuda_major) -> Path:
     existing = find_llama_server(LLAMA_DIR) if LLAMA_DIR.exists() else None
     if existing is not None:
         log(f"Reusing existing llama-server at {existing}")
         return existing
 
-    log("Fetching latest ggml-org/llama.cpp release metadata...")
+    log("Fetching recent ggml-org/llama.cpp releases metadata...")
     req = urllib.request.Request(
-        "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest",
+        "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10",
         headers={"Accept": "application/vnd.github+json", "User-Agent": "colab-serve"},
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
-        release = json.loads(resp.read().decode("utf-8"))
+        releases = json.loads(resp.read().decode("utf-8"))
 
-    asset_name, asset_url = select_cuda_asset_url(release.get("assets", []), cuda_major)
-    log(f"Downloading {asset_name} ...")
-    LLAMA_DIR.mkdir(parents=True, exist_ok=True)
-    tarball_path = LLAMA_DIR / asset_name
-    urllib.request.urlretrieve(asset_url, tarball_path)
+    chosen_assets = None
+    chosen_main = None
+    for rel in releases:
+        assets = rel.get("assets", [])
+        picked = select_cuda_asset_url(assets, cuda_major)
+        if picked is not None:
+            chosen_assets = assets
+            chosen_main = picked
+            log(f"Selected release {rel.get('tag_name')}: {picked[0]}")
+            break
 
-    log(f"Extracting {asset_name} ...")
-    with tarfile.open(tarball_path, "r:gz") as tf:
-        tf.extractall(LLAMA_DIR)
-    tarball_path.unlink(missing_ok=True)
+    if chosen_main is None or chosen_assets is None:
+        raise RuntimeError("No Ubuntu x64 CUDA tarball found in recent ggml-org/llama.cpp releases.")
+
+    asset_name, asset_url = chosen_main
+    _download_and_extract(asset_name, asset_url, LLAMA_DIR)
+
+    cudart = select_matching_cudart_asset_url(chosen_assets, asset_name)
+    if cudart is not None:
+        _download_and_extract(cudart[0], cudart[1], LLAMA_DIR)
 
     server_bin = find_llama_server(LLAMA_DIR)
     if server_bin is None:
@@ -490,8 +539,11 @@ def main() -> None:
     model_path, download_sec = download_model()
 
     env = os.environ.copy()
-    bin_dir = str(server_bin.parent)
-    env["LD_LIBRARY_PATH"] = f"{bin_dir}:{env.get('LD_LIBRARY_PATH', '')}"
+    lib_dirs = {str(server_bin.parent)}
+    for so_file in LLAMA_DIR.rglob("*.so*"):
+        if so_file.is_file() or so_file.is_symlink():
+            lib_dirs.add(str(so_file.parent))
+    env["LD_LIBRARY_PATH"] = ":".join(sorted(lib_dirs)) + ":" + env.get("LD_LIBRARY_PATH", "")
 
     help_proc = subprocess.run(
         [str(server_bin), "--help"],

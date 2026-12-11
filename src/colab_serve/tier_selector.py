@@ -110,6 +110,8 @@ def compute_gpu_tier_config(
     total_ctx = max(max_ctx_per_slot, _round_down_ctx(desired_total_ctx))
     total_ctx = min(total_ctx, vram_token_budget, MAX_TOTAL_CTX_POOL)
 
+    kv_cache_type = "q4_0" if (gpu.name == "L4" and free_vram_gb < 3.5) else "q8_0"
+
     return GPUTierConfig(
         name=gpu.name,
         colab_gpu=gpu.colab_gpu,
@@ -119,7 +121,7 @@ def compute_gpu_tier_config(
         total_ctx=total_ctx,
         max_ctx_per_slot=max_ctx_per_slot,
         offload_engram_cpu=offload_engram_cpu,
-        kv_cache_type="q8_0",
+        kv_cache_type=kv_cache_type,
         fallback_tiers=[],
         rank=gpu.rank,
         est_cu_per_hour=gpu.est_cu_per_hour,

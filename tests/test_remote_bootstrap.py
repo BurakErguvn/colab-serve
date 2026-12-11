@@ -9,6 +9,7 @@ from colab_serve.remote_bootstrap import (
     render_bootstrap_script,
     select_cuda_asset_url,
     select_gguf_files,
+    select_matching_cudart_asset_url,
 )
 
 
@@ -35,17 +36,21 @@ def test_adapt_params_for_vram():
 
 def test_select_cuda_asset_url_matches_cuda_major():
     assets = [
+        {"name": "cudart-llama-b9000-bin-ubuntu-cuda-13.5-x64.tar.gz", "browser_download_url": "https://ex/cudart13.tar.gz"},
         {"name": "llama-b9000-bin-ubuntu-x64.tar.gz", "browser_download_url": "https://ex/cpu.tar.gz"},
         {"name": "llama-b9000-bin-ubuntu-cuda-12.8-x64.tar.gz", "browser_download_url": "https://ex/c12.tar.gz"},
-        {"name": "llama-b9000-bin-ubuntu-cuda-13.0-x64.tar.gz", "browser_download_url": "https://ex/c13.tar.gz"},
+        {"name": "llama-b9000-bin-ubuntu-cuda-13.5-x64.tar.gz", "browser_download_url": "https://ex/c13.tar.gz"},
     ]
     name12, url12 = select_cuda_asset_url(assets, cuda_major=12)
     assert name12 == "llama-b9000-bin-ubuntu-cuda-12.8-x64.tar.gz"
     assert url12 == "https://ex/c12.tar.gz"
 
     name13, url13 = select_cuda_asset_url(assets, cuda_major=13)
-    assert name13 == "llama-b9000-bin-ubuntu-cuda-13.0-x64.tar.gz"
+    assert name13 == "llama-b9000-bin-ubuntu-cuda-13.5-x64.tar.gz"
     assert url13 == "https://ex/c13.tar.gz"
+
+    cudart = select_matching_cudart_asset_url(assets, name13)
+    assert cudart == ("cudart-llama-b9000-bin-ubuntu-cuda-13.5-x64.tar.gz", "https://ex/cudart13.tar.gz")
 
 
 def test_select_gguf_files_and_entrypoint():
