@@ -19,10 +19,11 @@ from colab_serve.colab_driver import (
     UsageSnapshot,
 )
 from colab_serve.config import GPUTierConfig, Settings
+from colab_serve.tier_selector import select_tier_for_demand
 
 logger = logging.getLogger(__name__)
 
-TIER_RANK: dict[str, int] = {"L4": 0, "A100": 1, "G4": 2}
+TIER_RANK: dict[str, int] = {"T4": 0, "L4": 1, "A100": 2, "G4": 3}
 
 
 class RuntimeState(str, enum.Enum):
@@ -106,7 +107,7 @@ class ActiveLease:
 
 
 class ColabRuntimeManager:
-    """Manages on-demand Colab GPU sessions with automatic scaling and idle teardown."""
+    """Manages on-demand Colab GPU sessions with model-aware automatic scaling and idle teardown."""
 
     def __init__(self, settings: Settings, backend: RuntimeBackend) -> None:
         self._settings = settings
@@ -147,13 +148,19 @@ class ColabRuntimeManager:
                 self._idle_reaper_loop(), name="colab-serve-idle-reaper"
             )
 
+    def _highest_eligible_tier(self) -> str:
+        return max(
+            self._settings.gpu_tiers.values(),
+            key=lambda t: (TIER_RANK.get(t.name, t.rank), t.rank),
+        ).name
+
     def select_tier_name(self, concurrent_requests: int, max_required_ctx: int) -> str:
-        """Choose the smallest GPU tier that comfortably handles concurrency + context."""
-        if concurrent_requests <= 2 and max_required_ctx <= 65536:
-            return "L4"
-        if concurrent_requests <= 5 and max_required_ctx <= 131072:
-            return "A100"
-        return "G4"
+        """Choose the smallest eligible GPU tier for the current model + demand."""
+        return select_tier_for_demand(
+            self._settings.gpu_tiers,
+            concurrent_requests=concurrent_requests,
+            max_required_ctx=max_required_ctx,
+        )
 
     def _is_tier_quota_blocked(self, tier_name: str) -> bool:
         until = self._quota_blocked_until.get(tier_name)
@@ -177,9 +184,10 @@ class ColabRuntimeManager:
 
         candidates = [
             name
-            for name, rank in sorted(TIER_RANK.items(), key=lambda kv: kv[1], reverse=True)
-            if rank > cur_rank and rank <= des_rank and name in self._settings.gpu_tiers
+            for name in self._settings.gpu_tiers
+            if cur_rank < TIER_RANK.get(name, 0) <= des_rank
         ]
+        candidates.sort(key=lambda n: TIER_RANK.get(n, 0), reverse=True)
         for candidate in candidates:
             if not self._is_tier_quota_blocked(candidate):
                 return candidate
@@ -190,12 +198,8 @@ class ColabRuntimeManager:
         desired_by_demand = self.select_tier_name(total_demand, estimated_ctx)
 
         needs_ctx = estimated_ctx > active.effective_max_ctx_per_slot
-        needs_slots = (
+        needs_slots = total_demand > active.bootstrap.parallel_slots or (
             active.tier.name == "L4" and total_demand >= self._settings.promote_queue_threshold
-        ) or (
-            active.tier.name == "A100"
-            and active.bootstrap.parallel_slots < 8
-            and total_demand > active.bootstrap.parallel_slots
         )
 
         if not (needs_ctx or needs_slots):
@@ -204,6 +208,8 @@ class ColabRuntimeManager:
 
     async def acquire(self, estimated_ctx: int = 8192) -> ActiveLease:
         """Acquire a lease to a ready Colab runtime, starting or promoting if needed."""
+        highest_tier = self._highest_eligible_tier()
+
         while True:
             waiter: _Waiter | None = None
             async with self._lock:
@@ -245,7 +251,8 @@ class ColabRuntimeManager:
                     self._waiters.append(waiter)
                     self._state = RuntimeState.COALESCING
                     self._coalesce_early_event.clear()
-                    if self.select_tier_name(len(self._waiters), estimated_ctx) == "G4":
+                    # Short-circuit coalescing immediately if already at highest eligible tier
+                    if self.select_tier_name(len(self._waiters), estimated_ctx) == highest_tier:
                         self._coalesce_early_event.set()
                     self._transition_task = asyncio.create_task(
                         self._run_coalesce_and_start(),
@@ -256,7 +263,7 @@ class ColabRuntimeManager:
                     waiter = _Waiter(estimated_ctx=estimated_ctx)
                     self._waiters.append(waiter)
                     max_ctx = max(w.estimated_ctx for w in self._waiters)
-                    if self.select_tier_name(len(self._waiters), max_ctx) == "G4":
+                    if self.select_tier_name(len(self._waiters), max_ctx) == highest_tier:
                         self._coalesce_early_event.set()
 
                 elif self._state in {
@@ -582,10 +589,14 @@ class ColabRuntimeManager:
                 "uptime_sec": round(time.time() - self._active.started_at, 1),
             }
 
+        profile = self._settings.model_profile
+        ordered_tiers = sorted(self._settings.gpu_tiers.values(), key=lambda t: t.rank)
         return {
             "state": self._state.value,
+            "preset": profile.preset_id,
             "model_id": self._settings.model_id,
             "hf_repo": self._settings.hf_repo,
+            "eligible_tiers": [t.name for t in ordered_tiers],
             "in_flight": self._in_flight,
             "queued": len(self._waiters),
             "idle_timeout_seconds": self._settings.idle_timeout_seconds,

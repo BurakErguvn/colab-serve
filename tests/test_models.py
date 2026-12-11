@@ -109,8 +109,8 @@ def test_custom_non_qwen_gguf_without_reasoning_controls():
     assert "reasoning_effort" not in upstream
     assert "presence_penalty" not in upstream
 
-    # Global quant override applies across all GPU tiers
-    assert settings.effective_quant(settings.gpu_tiers["L4"]) == "Q4_K_M"
+    # Global quant override applies across all eligible GPU tiers (70B @ Q4 -> G4 only)
+    assert list(settings.gpu_tiers.keys()) == ["G4"]
     assert settings.effective_quant(settings.gpu_tiers["G4"]) == "Q4_K_M"
 
 

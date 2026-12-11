@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-11
+
+### Added
+- **Model-Aware Automatic GPU Tier Selection (`T4 / L4 / A100 / G4`):** Computes physically eligible Colab GPUs, safe fallback chains, VRAM-budgeted context windows, and bandwidth-aware concurrency slots from each model's parameter count, active MoE parameters, and KV cache footprint.
+- **12 Curated 2026 Open-Source GGUF Presets (`catalog.py`):** `qwen4-35b-a3b`, `qwen3.6-35b-a3b`, `qwen3-coder-30b`, `glm-4.7-flash`, `gemma-4-26b-a4b`, `gemma-4-31b`, `gemma-4-12b`, `devstral-small`, `devstral-2-123b`, `gpt-oss-20b`, `gpt-oss-120b`, and `llama-4-scout`.
+- **Automatic Inference for Any Custom HF GGUF Repo:** Automatically estimates weight footprint, active MoE parameters, and eligible Colab GPUs for arbitrary `--hf-repo` GGUF models.
+- **New CLI Commands & Flags:** `colab-serve presets`, `colab-serve plan [--preset | --hf-repo]`, and `colab-serve serve --preset <name>`.
+- **Zero-Delay Coalescing Short-Circuit:** Single-tier large models (e.g. `gpt-oss-120b`, `devstral-2-123b` on `G4`) skip the cold-start burst wait and provision immediately.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added

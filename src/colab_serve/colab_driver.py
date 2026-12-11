@@ -278,6 +278,11 @@ class ColabCLIBackend:
             tmp_path = Path(tmp.name)
 
         quant = self._settings.effective_quant(tier)
+        engram_tensor = (
+            self._settings.model_profile.engram_offload_tensor or ""
+            if self._settings.enable_engram_offload
+            else ""
+        )
         env_vars = [
             f"HF_REPO={self._settings.hf_repo}",
             f"QUANT={quant}",
@@ -285,7 +290,8 @@ class ColabCLIBackend:
             f"REMOTE_PORT={self._settings.remote_port}",
             f"PARALLEL_SLOTS={tier.parallel_slots}",
             f"TOTAL_CTX={tier.total_ctx}",
-            f"ENABLE_ENGRAM_OFFLOAD={'1' if self._settings.enable_engram_offload else '0'}",
+            f"ENABLE_ENGRAM_OFFLOAD={'1' if engram_tensor else '0'}",
+            f"ENGRAM_OFFLOAD_TENSOR={engram_tensor}",
             f"OFFLOAD_ENGRAM_CPU={'1' if tier.offload_engram_cpu else '0'}",
             f"KV_CACHE_TYPE={tier.kv_cache_type}",
         ]

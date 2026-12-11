@@ -1,14 +1,16 @@
-"""Configuration models and GPU tier definitions for colab-serve."""
+"""Configuration models and dynamic GPU tier definitions for colab-serve."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ReasoningEffort = Literal["off", "low", "high", "xhigh"]
+from colab_serve.catalog import ModelProfile, resolve_model_profile
+
+ReasoningEffort = Literal["off", "low", "medium", "high", "xhigh"]
 
 
 class GPUTierConfig(BaseModel):
@@ -24,48 +26,8 @@ class GPUTierConfig(BaseModel):
     offload_engram_cpu: bool = True
     kv_cache_type: str = "q8_0"
     fallback_tiers: list[str] = Field(default_factory=list)
-
-
-def default_gpu_tiers() -> dict[str, GPUTierConfig]:
-    """Return the built-in L4 / A100 / G4 tier profiles."""
-    return {
-        "L4": GPUTierConfig(
-            name="L4",
-            colab_gpu="L4",
-            high_mem=False,
-            quant="UD-IQ4_XS",
-            parallel_slots=2,
-            total_ctx=131072,
-            max_ctx_per_slot=65536,
-            offload_engram_cpu=True,
-            kv_cache_type="q8_0",
-            fallback_tiers=[],
-        ),
-        "A100": GPUTierConfig(
-            name="A100",
-            colab_gpu="A100",
-            high_mem=True,
-            quant="UD-Q4_K_M",
-            parallel_slots=6,
-            total_ctx=393216,
-            max_ctx_per_slot=131072,
-            offload_engram_cpu=True,
-            kv_cache_type="q8_0",
-            fallback_tiers=["L4"],
-        ),
-        "G4": GPUTierConfig(
-            name="G4",
-            colab_gpu="G4",
-            high_mem=True,
-            quant="UD-Q4_K_M",
-            parallel_slots=8,
-            total_ctx=524288,
-            max_ctx_per_slot=262144,
-            offload_engram_cpu=False,
-            kv_cache_type="q8_0",
-            fallback_tiers=["A100", "L4"],
-        ),
-    }
+    rank: int = 0
+    est_cu_per_hour: float = 0.0
 
 
 class Settings(BaseSettings):
@@ -96,7 +58,8 @@ class Settings(BaseSettings):
     remote_port: int = 8080
     local_tunnel_port: int = 18080
 
-    # General-purpose GGUF model settings (default preset: Qwen4-35B-A3B)
+    # Preset or custom Hugging Face GGUF settings (default preset: qwen4-35b-a3b)
+    preset: str | None = None
     model_id: str = "qwen4-35b-a3b"
     hf_repo: str = "unsloth/Qwen4-35B-A3B-GGUF"
     default_quant: str | None = None
@@ -107,7 +70,51 @@ class Settings(BaseSettings):
     default_context_per_agent: int = 65536
     upstream_model_alias: str = "Qwen4-35B-A3B"
 
-    gpu_tiers: dict[str, GPUTierConfig] = Field(default_factory=default_gpu_tiers)
+    gpu_tiers: dict[str, GPUTierConfig] = Field(default_factory=dict)
+
+    _model_profile: ModelProfile | None = PrivateAttr(default=None)
+
+    def model_post_init(self, __context: Any) -> None:
+        self.recompute_profile_and_tiers(explicit_fields=set(self.model_fields_set))
+
+    def recompute_profile_and_tiers(self, explicit_fields: set[str] | None = None) -> None:
+        """Resolve ModelProfile and compute model-aware eligible Colab GPU tiers."""
+        from colab_serve.tier_selector import build_tiers_for_profile
+
+        explicit = explicit_fields or set()
+        profile = resolve_model_profile(
+            preset=self.preset,
+            hf_repo=self.hf_repo if ("hf_repo" in explicit or not self.preset) else None,
+            model_id=self.model_id if ("model_id" in explicit or not self.preset) else None,
+            quant=self.default_quant,
+            enable_reasoning=(
+                self.enable_reasoning_controls if "enable_reasoning_controls" in explicit else None
+            ),
+        )
+        self._model_profile = profile
+
+        if "hf_repo" not in explicit:
+            self.hf_repo = profile.hf_repo
+        if "model_id" not in explicit:
+            self.model_id = profile.preset_id
+        if "upstream_model_alias" not in explicit:
+            self.upstream_model_alias = (
+                "Qwen4-35B-A3B" if profile.preset_id == "qwen4-35b-a3b" else self.model_id
+            )
+        if "enable_reasoning_controls" not in explicit:
+            self.enable_reasoning_controls = profile.supports_reasoning
+        if "default_reasoning_effort" not in explicit and profile.supports_reasoning:
+            self.default_reasoning_effort = profile.default_reasoning_effort  # type: ignore[assignment]
+        if "enable_engram_offload" not in explicit:
+            self.enable_engram_offload = profile.engram_offload_tensor is not None
+
+        if "gpu_tiers" not in explicit or not self.gpu_tiers:
+            self.gpu_tiers = build_tiers_for_profile(profile, quant_override=self.default_quant)
+
+    @property
+    def model_profile(self) -> ModelProfile:
+        assert self._model_profile is not None
+        return self._model_profile
 
     @property
     def expanded_ssh_identity(self) -> Path:

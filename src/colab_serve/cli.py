@@ -1,4 +1,4 @@
-"""Command-line interface for colab-serve (serve, check, status, stop)."""
+"""Command-line interface for colab-serve (serve, presets, plan, check, status, stop)."""
 
 from __future__ import annotations
 
@@ -14,9 +14,90 @@ import httpx
 import uvicorn
 
 from colab_serve import __version__
+from colab_serve.catalog import MODEL_PRESETS
 from colab_serve.colab_driver import ColabCLIBackend
 from colab_serve.config import Settings
 from colab_serve.server import create_app
+from colab_serve.tier_selector import build_tiers_for_profile, select_tier_for_demand
+
+
+def _apply_model_args(args: argparse.Namespace, settings: Settings) -> None:
+    explicit: set[str] = set()
+    if getattr(args, "preset", None):
+        settings.preset = args.preset
+    if getattr(args, "hf_repo", None):
+        settings.hf_repo = args.hf_repo
+        explicit.add("hf_repo")
+    if getattr(args, "model_id", None):
+        settings.model_id = args.model_id
+        settings.upstream_model_alias = args.model_id
+        explicit.update({"model_id", "upstream_model_alias"})
+    if getattr(args, "quant", None):
+        settings.default_quant = args.quant
+        explicit.add("default_quant")
+    if getattr(args, "no_reasoning", False):
+        settings.enable_reasoning_controls = False
+        explicit.add("enable_reasoning_controls")
+    if getattr(args, "no_engram_offload", False):
+        settings.enable_engram_offload = False
+        explicit.add("enable_engram_offload")
+    settings.recompute_profile_and_tiers(explicit_fields=explicit)
+
+
+def _cmd_presets() -> int:
+    header = (
+        f"{'PRESET':<18} {'ARCH':<14} {'4-BIT':<9} {'ELIGIBLE GPUS':<20} "
+        f"{'MAX SLOTS':<10} {'REASONING':<18} {'HF REPO'}"
+    )
+    print(header)
+    print("-" * len(header))
+    for preset_id, prof in MODEL_PRESETS.items():
+        tiers = build_tiers_for_profile(prof)
+        ordered = sorted(tiers.values(), key=lambda t: t.rank)
+        gpu_list = " -> ".join(t.name for t in ordered)
+        arch = f"{prof.total_params_b:g}B" + (
+            f"/A{prof.active_params_b:g}B" if prof.is_moe else " Dense"
+        )
+        size_str = f"~{prof.vram_weights_gb:g} GB"
+        max_slots = f"{ordered[0].parallel_slots}-{ordered[-1].parallel_slots}" if len(ordered) > 1 else str(ordered[0].parallel_slots)
+        reason = "/".join(prof.reasoning_efforts) if prof.supports_reasoning else "off"
+        print(
+            f"{preset_id:<18} {arch:<14} {size_str:<9} {gpu_list:<20} "
+            f"{max_slots:<10} {reason:<18} {prof.hf_repo}"
+        )
+    return 0
+
+
+def _cmd_plan(args: argparse.Namespace, settings: Settings) -> int:
+    _apply_model_args(args, settings)
+    prof = settings.model_profile
+    tiers = settings.gpu_tiers
+    ordered = sorted(tiers.values(), key=lambda t: t.rank)
+
+    print(f"Model:     {settings.model_id} ({prof.description})")
+    print(f"HF Repo:   {settings.hf_repo}")
+    print(f"Reasoning: {'/'.join(prof.reasoning_efforts) if settings.enable_reasoning_controls else 'disabled'}")
+    print()
+    print("Eligible Colab GPU Tiers:")
+    print(f"  {'GPU':<6} {'QUANT':<11} {'SLOTS':<7} {'TOTAL CTX':<11} {'MAX/SLOT':<10} {'CU/HR':<7} {'FALLBACK'}")
+    for t in ordered:
+        fb = " -> ".join(t.fallback_tiers) if t.fallback_tiers else "-"
+        print(
+            f"  {t.name:<6} {settings.effective_quant(t):<11} {t.parallel_slots:<7} "
+            f"{t.total_ctx:<11} {t.max_ctx_per_slot:<10} ~{t.est_cu_per_hour:<6.1f} {fb}"
+        )
+
+    print()
+    print("Automatic Routing Matrix (Agents x Context per Agent):")
+    contexts = [32768, 65536, 131072]
+    print(f"  {'AGENTS':<8}" + "".join(f"{f'{c // 1024}K ctx':<12}" for c in contexts))
+    for agents in (1, 2, 4, 8):
+        row = f"  {agents:<8}"
+        for ctx in contexts:
+            picked = select_tier_for_demand(tiers, concurrent_requests=agents, max_required_ctx=ctx)
+            row += f"{picked:<12}"
+        print(row)
+    return 0
 
 
 def _cmd_check(settings: Settings) -> int:
@@ -80,17 +161,7 @@ def _cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
         settings.idle_timeout_seconds = args.idle_timeout
     if args.coalesce is not None:
         settings.burst_coalesce_seconds = args.coalesce
-    if args.hf_repo:
-        settings.hf_repo = args.hf_repo
-    if args.model_id:
-        settings.model_id = args.model_id
-        settings.upstream_model_alias = args.model_id
-    if args.quant:
-        settings.default_quant = args.quant
-    if args.no_reasoning:
-        settings.enable_reasoning_controls = False
-    if args.no_engram_offload:
-        settings.enable_engram_offload = False
+    _apply_model_args(args, settings)
 
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,
@@ -144,6 +215,43 @@ def _cmd_stop(args: argparse.Namespace, settings: Settings) -> int:
     return 0 if stopped_via_api else 1
 
 
+def _add_model_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--preset",
+        type=str,
+        default=None,
+        help="Built-in model preset (run `colab-serve presets` to list all 12 presets)",
+    )
+    parser.add_argument(
+        "--hf-repo",
+        type=str,
+        default=None,
+        help="Hugging Face GGUF repository (default: unsloth/Qwen4-35B-A3B-GGUF)",
+    )
+    parser.add_argument(
+        "--model-id",
+        type=str,
+        default=None,
+        help="Public OpenAI model ID exposed on /v1/models",
+    )
+    parser.add_argument(
+        "--quant",
+        type=str,
+        default=None,
+        help="Override GGUF quant tag across all tiers (e.g. Q4_K_M, UD-IQ4_XS)",
+    )
+    parser.add_argument(
+        "--no-reasoning",
+        action="store_true",
+        help="Disable reasoning_effort / thinking template controls",
+    )
+    parser.add_argument(
+        "--no-engram-offload",
+        action="store_true",
+        help="Disable Qwen4 per_layer_token_embd CPU offload flag",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="colab-serve",
@@ -156,34 +264,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve_p = sub.add_parser("serve", help="Start the local OpenAI-compatible proxy server")
     serve_p.add_argument("--host", type=str, default=None, help="Bind host (default: 127.0.0.1)")
     serve_p.add_argument("--port", type=int, default=None, help="Bind port (default: 8000)")
-    serve_p.add_argument(
-        "--hf-repo",
-        type=str,
-        default=None,
-        help="Hugging Face GGUF repository (default: unsloth/Qwen4-35B-A3B-GGUF)",
-    )
-    serve_p.add_argument(
-        "--model-id",
-        type=str,
-        default=None,
-        help="Public OpenAI model ID exposed on /v1/models (default: qwen4-35b-a3b)",
-    )
-    serve_p.add_argument(
-        "--quant",
-        type=str,
-        default=None,
-        help="Override GGUF quant tag across all tiers (e.g. Q4_K_M, UD-IQ4_XS)",
-    )
-    serve_p.add_argument(
-        "--no-reasoning",
-        action="store_true",
-        help="Disable reasoning_effort / thinking template controls (for non-thinking GGUFs)",
-    )
-    serve_p.add_argument(
-        "--no-engram-offload",
-        action="store_true",
-        help="Disable Qwen4 per_layer_token_embd CPU offload flag",
-    )
+    _add_model_flags(serve_p)
     serve_p.add_argument(
         "--idle-timeout",
         type=float,
@@ -197,6 +278,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cold-start burst coalescing window in seconds (default: 2.5)",
     )
     serve_p.add_argument("--debug", action="store_true", help="Enable debug logging")
+
+    sub.add_parser("presets", help="List all built-in open-source model presets and eligible Colab GPUs")
+
+    plan_p = sub.add_parser(
+        "plan",
+        help="Preview automatic GPU tier selection and routing matrix for a preset or custom GGUF",
+    )
+    _add_model_flags(plan_p)
 
     sub.add_parser("check", help="Check colab CLI, SSH key, auth status, and compute-unit balance")
     sub.add_parser(
@@ -218,6 +307,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     settings = Settings()
 
+    if args.command == "presets":
+        return _cmd_presets()
+    if args.command == "plan":
+        return _cmd_plan(args, settings)
     if args.command == "check":
         return _cmd_check(settings)
     if args.command == "serve":

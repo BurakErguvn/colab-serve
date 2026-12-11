@@ -21,9 +21,11 @@ def test_rendered_bootstrap_script_parses_and_compiles():
 
 
 def test_adapt_params_for_vram():
+    # T4 (~15GB)
+    assert adapt_params_for_vram(15360, 8, 524288, False) == (2, 131072, False)
     # L4 (~23GB)
-    assert adapt_params_for_vram(23034, 8, 524288, True) == (2, 131072, True)
-    assert adapt_params_for_vram(23034, 8, 524288, False) == (2, 131072, False)
+    assert adapt_params_for_vram(23034, 8, 524288, True) == (4, 262144, True)
+    assert adapt_params_for_vram(23034, 8, 524288, False) == (4, 262144, False)
     # A100 40GB
     assert adapt_params_for_vram(40960, 8, 524288, True) == (6, 393216, True)
     # A100 80GB / G4 96GB

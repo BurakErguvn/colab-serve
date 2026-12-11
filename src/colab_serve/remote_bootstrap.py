@@ -29,7 +29,13 @@ def adapt_params_for_vram(
         ctx = min(requested_ctx, 393216)
         return parallel, ctx, requested_offload_engram
 
-    # ~22-24GB L4: cap slots/ctx to prevent OOM
+    if vram_gb >= 18.0:
+        # ~22-24GB L4: cap slots/ctx to prevent OOM
+        parallel = min(requested_parallel, 4)
+        ctx = min(requested_ctx, 262144)
+        return parallel, ctx, requested_offload_engram
+
+    # ~15-16GB T4: tight VRAM cap
     parallel = min(requested_parallel, 2)
     ctx = min(requested_ctx, 131072)
     return parallel, ctx, requested_offload_engram
@@ -104,6 +110,7 @@ def build_llama_server_cmd(
     kv_cache_type: str,
     offload_engram_cpu: bool,
     default_reasoning_effort: str | None,
+    engram_offload_tensor: str | None = "per_layer_token_embd=CPU",
 ) -> list[str]:
     """Build a llama-server argv list guarded by actual flags present in `--help`."""
     cmd = [
@@ -152,10 +159,12 @@ def build_llama_server_cmd(
     if "--lazy-mode" in help_text:
         cmd.extend(["--lazy-mode", "on"])
 
-    if offload_engram_cpu and (
-        "-ot," in help_text or "--override-tensor" in help_text or " -ot " in help_text
+    if (
+        offload_engram_cpu
+        and engram_offload_tensor
+        and ("-ot," in help_text or "--override-tensor" in help_text or " -ot " in help_text)
     ):
-        cmd.extend(["-ot", "per_layer_token_embd=CPU"])
+        cmd.extend(["-ot", engram_offload_tensor])
 
     if default_reasoning_effort and "--reasoning-effort" in help_text:
         cmd.extend(["--reasoning-effort", default_reasoning_effort])
@@ -184,7 +193,12 @@ REMOTE_PORT = int(os.environ.get("REMOTE_PORT", "8080"))
 REQ_PARALLEL = int(os.environ.get("PARALLEL_SLOTS", "2"))
 REQ_CTX = int(os.environ.get("TOTAL_CTX", "131072"))
 ENABLE_ENGRAM_OFFLOAD = os.environ.get("ENABLE_ENGRAM_OFFLOAD", "1") == "1"
-REQ_OFFLOAD_ENGRAM = (os.environ.get("OFFLOAD_ENGRAM_CPU", "1") == "1") and ENABLE_ENGRAM_OFFLOAD
+ENGRAM_OFFLOAD_TENSOR = os.environ.get("ENGRAM_OFFLOAD_TENSOR") or ""
+REQ_OFFLOAD_ENGRAM = (
+    (os.environ.get("OFFLOAD_ENGRAM_CPU", "1") == "1")
+    and ENABLE_ENGRAM_OFFLOAD
+    and bool(ENGRAM_OFFLOAD_TENSOR)
+)
 KV_CACHE_TYPE = os.environ.get("KV_CACHE_TYPE", "q8_0")
 DEFAULT_EFFORT = os.environ.get("DEFAULT_REASONING_EFFORT") or None
 HF_TOKEN = os.environ.get("HF_TOKEN") or None
@@ -247,6 +261,8 @@ def adapt_params_for_vram(vram_mib: int, requested_parallel: int, requested_ctx:
         return requested_parallel, requested_ctx, False
     if vram_gb >= 35.0:
         return min(requested_parallel, 6), min(requested_ctx, 393216), requested_offload_engram
+    if vram_gb >= 18.0:
+        return min(requested_parallel, 4), min(requested_ctx, 262144), requested_offload_engram
     return min(requested_parallel, 2), min(requested_ctx, 131072), requested_offload_engram
 
 
@@ -429,8 +445,8 @@ def build_llama_server_cmd(
         cmd.extend(["--load-mode", "mmap"])
     if "--lazy-mode" in help_text:
         cmd.extend(["--lazy-mode", "on"])
-    if offload_engram_cpu and ("-ot," in help_text or "--override-tensor" in help_text or " -ot " in help_text):
-        cmd.extend(["-ot", "per_layer_token_embd=CPU"])
+    if offload_engram_cpu and ENGRAM_OFFLOAD_TENSOR and ("-ot," in help_text or "--override-tensor" in help_text or " -ot " in help_text):
+        cmd.extend(["-ot", ENGRAM_OFFLOAD_TENSOR])
     if default_reasoning_effort and "--reasoning-effort" in help_text:
         cmd.extend(["--reasoning-effort", default_reasoning_effort])
     return cmd

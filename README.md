@@ -87,18 +87,54 @@ uv run colab-serve check
 uv run colab-serve serve
 ```
 
-**Run any other Hugging Face GGUF model:**
+**Switch to any of the 12 built-in open-source presets:**
+
+```bash
+# Inspect all 12 curated presets and their eligible Colab GPUs
+uv run colab-serve presets
+
+# Preview exact automatic GPU routing before spending any Compute Units
+uv run colab-serve plan --preset gpt-oss-20b
+uv run colab-serve plan --preset gemma-4-26b-a4b
+
+# Serve any preset with automatic model-aware GPU scaling
+uv run colab-serve serve --preset glm-4.7-flash
+uv run colab-serve serve --preset gpt-oss-20b
+uv run colab-serve serve --preset gpt-oss-120b
+```
+
+**Or run any custom Hugging Face GGUF model (auto-infers GPU tiering from model size & quant):**
 
 ```bash
 uv run colab-serve serve \
   --hf-repo bartowski/Llama-3.3-70B-Instruct-GGUF \
   --model-id llama-3.3-70b \
   --quant Q4_K_M \
-  --no-reasoning \
-  --no-engram-offload
+  --no-reasoning
 ```
 
 The OpenAI-compatible API is now listening on `http://127.0.0.1:8000/v1`.
+
+---
+
+## Built-in Model Presets & Automatic GPU Scaling
+
+`colab-serve` computes eligible Colab GPU tiers (`T4 16GB`, `L4 24GB`, `A100 40/80GB`, `G4 96GB`) from each model's **4-bit weight size**, **active MoE/dense parameters (memory bandwidth)**, and **KV-cache bytes/token**:
+
+| Preset | Architecture | 4-bit Size | Eligible Colab GPUs | Reasoning | Hugging Face Repo |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `qwen4-35b-a3b` *(default)* | 35B MoE + 20B Engram (3.8B active) | ~18 GB (+12 GB) | `L4 → A100 → G4` | `off/low/high/xhigh` | `unsloth/Qwen4-35B-A3B-GGUF` |
+| `qwen3.6-35b-a3b` | 35B MoE (3B active) | ~19 GB | `L4 → A100 → G4` | `off/low/high` | `unsloth/Qwen3.6-35B-A3B-GGUF` |
+| `qwen3-coder-30b` | 30.5B MoE (3.3B active) | ~17.5 GB | `L4 → A100 → G4` | off | `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` |
+| `glm-4.7-flash` | 30B MoE (3B active) | ~17.5 GB | `L4 → A100 → G4` | `off/low/high` | `unsloth/GLM-4.7-Flash-GGUF` |
+| `gemma-4-26b-a4b` | 26B MoE (4B active) | ~16 GB | `L4 → A100 → G4` | `off/low/high` | `unsloth/gemma-4-26B-A4B-it-GGUF` |
+| `gemma-4-31b` | 31B Dense | ~18.5 GB | `L4 → A100 → G4` | `off/low/high` | `unsloth/gemma-4-31B-it-GGUF` |
+| `gemma-4-12b` | 12B Dense | ~7.5 GB | `T4 → L4 → A100 → G4` | `off/low/high` | `unsloth/gemma-4-12b-it-GGUF` |
+| `devstral-small` | 24B Dense (SWE) | ~14.5 GB | `L4 → A100 → G4` | off | `unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF` |
+| `devstral-2-123b` | 123B Dense (SWE) | ~71 GB | `G4` | off | `unsloth/Devstral-2-123B-Instruct-2512-GGUF` |
+| `gpt-oss-20b` | 21B MoE (3.6B active) | ~12 GB | `T4 → L4 → A100 → G4` | `low/medium/high` | `unsloth/gpt-oss-20b-GGUF` |
+| `gpt-oss-120b` | 117B MoE (5.1B active) | ~65 GB | `G4` | `low/medium/high` | `unsloth/gpt-oss-120b-GGUF` |
+| `llama-4-scout` | 109B MoE (17B active) | ~60 GB | `G4` | off | `unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF` |
 
 ---
 

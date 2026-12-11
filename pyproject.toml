@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "colab-serve"
-version = "0.1.0"
+version = "0.2.0"
 description = "Scale-to-zero OpenAI-compatible LLM server on Google Colab GPUs with automatic L4/A100/G4 scaling"
 readme = "README.md"
 license = "Apache-2.0"
