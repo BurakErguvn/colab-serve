@@ -1,0 +1,234 @@
+"""Command-line interface for colab-serve (serve, check, status, stop)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import shutil
+import sys
+from typing import Sequence
+
+import httpx
+import uvicorn
+
+from colab_serve import __version__
+from colab_serve.colab_driver import ColabCLIBackend
+from colab_serve.config import Settings
+from colab_serve.server import create_app
+
+
+def _cmd_check(settings: Settings) -> int:
+    print(f"colab-serve v{__version__} environment check\n")
+
+    colab_path = shutil.which(settings.colab_binary)
+    if colab_path:
+        print(f"[OK] colab CLI found: {colab_path}")
+    else:
+        print(
+            f"[FAIL] '{settings.colab_binary}' not found in PATH. "
+            "Install with: uv tool install google-colab-cli"
+        )
+        return 1
+
+    ssh_path = shutil.which("ssh")
+    if ssh_path:
+        print(f"[OK] ssh client found: {ssh_path}")
+    else:
+        print("[FAIL] 'ssh' not found in PATH.")
+        return 1
+
+    key_path = settings.expanded_ssh_identity
+    pub_path = key_path.with_suffix(key_path.suffix + ".pub")
+    if key_path.exists():
+        print(f"[OK] SSH identity found: {key_path} (pub exists: {pub_path.exists()})")
+    else:
+        print(f"[WARN] SSH identity not found at {key_path}. Generate with: ssh-keygen -t ed25519")
+
+    backend = ColabCLIBackend(settings)
+
+    async def _run_checks() -> int:
+        auth = await backend.check_auth()
+        if auth.authenticated:
+            who = f" ({auth.email})" if auth.email else ""
+            print(f"[OK] colab CLI authenticated{who}")
+        else:
+            print("[WARN] colab CLI is NOT authenticated yet.")
+            print("       Run `colab whoami` once in your terminal to complete Google OAuth login.")
+            return 0
+
+        usage = await backend.get_usage()
+        if usage.balance_cu is not None or usage.burn_rate_cu_per_hour is not None:
+            print(
+                f"[OK] colab usage: balance={usage.balance_cu} CU, "
+                f"rate={usage.burn_rate_cu_per_hour} CU/hr"
+            )
+        elif usage.raw_output:
+            print(f"[INFO] colab usage output:\n{usage.raw_output}")
+        return 0
+
+    return asyncio.run(_run_checks())
+
+
+def _cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
+    if args.host:
+        settings.host = args.host
+    if args.port:
+        settings.port = args.port
+    if args.idle_timeout is not None:
+        settings.idle_timeout_seconds = args.idle_timeout
+    if args.coalesce is not None:
+        settings.burst_coalesce_seconds = args.coalesce
+    if args.hf_repo:
+        settings.hf_repo = args.hf_repo
+    if args.model_id:
+        settings.model_id = args.model_id
+        settings.upstream_model_alias = args.model_id
+    if args.quant:
+        settings.default_quant = args.quant
+    if args.no_reasoning:
+        settings.enable_reasoning_controls = False
+    if args.no_engram_offload:
+        settings.enable_engram_offload = False
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.debug else logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+    app = create_app(settings=settings)
+    uvicorn.run(
+        app,
+        host=settings.host,
+        port=settings.port,
+        log_level="debug" if args.debug else "info",
+    )
+    return 0
+
+
+def _cmd_status(settings: Settings) -> int:
+    url = f"http://{settings.host}:{settings.port}/admin/status"
+    headers = {"Authorization": f"Bearer {settings.api_key}"} if settings.api_key else {}
+    try:
+        resp = httpx.get(url, headers=headers, timeout=5.0)
+        resp.raise_for_status()
+        print(json.dumps(resp.json(), indent=2))
+        return 0
+    except Exception as exc:
+        print(f"Could not reach colab-serve server at {url}: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_stop(args: argparse.Namespace, settings: Settings) -> int:
+    url = f"http://{settings.host}:{settings.port}/admin/shutdown"
+    headers = {"Authorization": f"Bearer {settings.api_key}"} if settings.api_key else {}
+    stopped_via_api = False
+    try:
+        resp = httpx.post(url, headers=headers, timeout=30.0)
+        resp.raise_for_status()
+        print(json.dumps(resp.json(), indent=2))
+        stopped_via_api = True
+    except Exception as exc:
+        print(f"Proxy at {url} unreachable ({exc}).", file=sys.stderr)
+
+    if args.force_colab:
+        backend = ColabCLIBackend(settings)
+
+        async def _force_stop() -> None:
+            code, out, err = await backend._run_colab(["stop", "--all"], timeout=30.0)
+            print((out or err).strip() or f"colab stop --all exited with {code}")
+
+        asyncio.run(_force_stop())
+        return 0
+
+    return 0 if stopped_via_api else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="colab-serve",
+        description="Scale-to-zero OpenAI-compatible LLM server on Google Colab GPUs.",
+    )
+    parser.add_argument("--version", action="version", version=f"colab-serve {__version__}")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    serve_p = sub.add_parser("serve", help="Start the local OpenAI-compatible proxy server")
+    serve_p.add_argument("--host", type=str, default=None, help="Bind host (default: 127.0.0.1)")
+    serve_p.add_argument("--port", type=int, default=None, help="Bind port (default: 8000)")
+    serve_p.add_argument(
+        "--hf-repo",
+        type=str,
+        default=None,
+        help="Hugging Face GGUF repository (default: unsloth/Qwen4-35B-A3B-GGUF)",
+    )
+    serve_p.add_argument(
+        "--model-id",
+        type=str,
+        default=None,
+        help="Public OpenAI model ID exposed on /v1/models (default: qwen4-35b-a3b)",
+    )
+    serve_p.add_argument(
+        "--quant",
+        type=str,
+        default=None,
+        help="Override GGUF quant tag across all tiers (e.g. Q4_K_M, UD-IQ4_XS)",
+    )
+    serve_p.add_argument(
+        "--no-reasoning",
+        action="store_true",
+        help="Disable reasoning_effort / thinking template controls (for non-thinking GGUFs)",
+    )
+    serve_p.add_argument(
+        "--no-engram-offload",
+        action="store_true",
+        help="Disable Qwen4 per_layer_token_embd CPU offload flag",
+    )
+    serve_p.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=None,
+        help="Idle seconds before automatically stopping the Colab GPU (default: 600)",
+    )
+    serve_p.add_argument(
+        "--coalesce",
+        type=float,
+        default=None,
+        help="Cold-start burst coalescing window in seconds (default: 2.5)",
+    )
+    serve_p.add_argument("--debug", action="store_true", help="Enable debug logging")
+
+    sub.add_parser("check", help="Check colab CLI, SSH key, auth status, and compute-unit balance")
+    sub.add_parser(
+        "status", help="Show active Colab runtime and usage history from the running proxy"
+    )
+
+    stop_p = sub.add_parser("stop", help="Immediately stop the active Colab GPU runtime")
+    stop_p.add_argument(
+        "--force-colab",
+        action="store_true",
+        help="Also run `colab stop --all` directly to clean up any orphaned sessions",
+    )
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    settings = Settings()
+
+    if args.command == "check":
+        return _cmd_check(settings)
+    if args.command == "serve":
+        return _cmd_serve(args, settings)
+    if args.command == "status":
+        return _cmd_status(settings)
+    if args.command == "stop":
+        return _cmd_stop(args, settings)
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

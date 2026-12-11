@@ -1,0 +1,43 @@
+{
+  "providers": {
+    "colab-serve": {
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "api": "openai-completions",
+      "apiKey": "local",
+      "models": [
+        {
+          "id": "qwen4-35b-a3b",
+          "name": "Qwen4-35B-A3B (Default High)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 131072,
+          "maxTokens": 32768
+        },
+        {
+          "id": "qwen4-35b-a3b:low",
+          "name": "Qwen4-35B-A3B (Low Reasoning)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 65536,
+          "maxTokens": 16384
+        },
+        {
+          "id": "qwen4-35b-a3b:xhigh",
+          "name": "Qwen4-35B-A3B (XHigh Reasoning)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 262144,
+          "maxTokens": 32768
+        },
+        {
+          "id": "qwen4-35b-a3b:off",
+          "name": "Qwen4-35B-A3B (No Thinking)",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 65536,
+          "maxTokens": 16384
+        }
+      ]
+    }
+  }
+}

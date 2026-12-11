@@ -1,0 +1,118 @@
+"""Configuration models and GPU tier definitions for colab-serve."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ReasoningEffort = Literal["off", "low", "high", "xhigh"]
+
+
+class GPUTierConfig(BaseModel):
+    """Hardware and llama-server serving profile for a Colab GPU tier."""
+
+    name: str
+    colab_gpu: str
+    high_mem: bool = False
+    quant: str
+    parallel_slots: int
+    total_ctx: int
+    max_ctx_per_slot: int
+    offload_engram_cpu: bool = True
+    kv_cache_type: str = "q8_0"
+    fallback_tiers: list[str] = Field(default_factory=list)
+
+
+def default_gpu_tiers() -> dict[str, GPUTierConfig]:
+    """Return the built-in L4 / A100 / G4 tier profiles."""
+    return {
+        "L4": GPUTierConfig(
+            name="L4",
+            colab_gpu="L4",
+            high_mem=False,
+            quant="UD-IQ4_XS",
+            parallel_slots=2,
+            total_ctx=131072,
+            max_ctx_per_slot=65536,
+            offload_engram_cpu=True,
+            kv_cache_type="q8_0",
+            fallback_tiers=[],
+        ),
+        "A100": GPUTierConfig(
+            name="A100",
+            colab_gpu="A100",
+            high_mem=True,
+            quant="UD-Q4_K_M",
+            parallel_slots=6,
+            total_ctx=393216,
+            max_ctx_per_slot=131072,
+            offload_engram_cpu=True,
+            kv_cache_type="q8_0",
+            fallback_tiers=["L4"],
+        ),
+        "G4": GPUTierConfig(
+            name="G4",
+            colab_gpu="G4",
+            high_mem=True,
+            quant="UD-Q4_K_M",
+            parallel_slots=8,
+            total_ctx=524288,
+            max_ctx_per_slot=262144,
+            offload_engram_cpu=False,
+            kv_cache_type="q8_0",
+            fallback_tiers=["A100", "L4"],
+        ),
+    }
+
+
+class Settings(BaseSettings):
+    """Runtime settings loaded from environment variables (COLAB_SERVE_*) or .env."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="COLAB_SERVE_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    host: str = "127.0.0.1"
+    port: int = 8000
+    api_key: str | None = None
+
+    idle_timeout_seconds: float = 600.0
+    burst_coalesce_seconds: float = 2.5
+    promote_queue_threshold: int = 3
+    drain_timeout_seconds: float = 120.0
+    quota_cooldown_seconds: float = 300.0
+
+    colab_binary: str = "colab"
+    colab_auth: Literal["oauth2", "adc"] = "oauth2"
+    colab_config_path: str | None = None
+    session_prefix: str = "cserve"
+    ssh_identity_path: str = "~/.ssh/id_ed25519"
+    remote_port: int = 8080
+    local_tunnel_port: int = 18080
+
+    # General-purpose GGUF model settings (default preset: Qwen4-35B-A3B)
+    model_id: str = "qwen4-35b-a3b"
+    hf_repo: str = "unsloth/Qwen4-35B-A3B-GGUF"
+    default_quant: str | None = None
+    hf_token: str | None = None
+    enable_reasoning_controls: bool = True
+    enable_engram_offload: bool = True
+    default_reasoning_effort: ReasoningEffort = "high"
+    default_context_per_agent: int = 65536
+    upstream_model_alias: str = "Qwen4-35B-A3B"
+
+    gpu_tiers: dict[str, GPUTierConfig] = Field(default_factory=default_gpu_tiers)
+
+    @property
+    def expanded_ssh_identity(self) -> Path:
+        return Path(self.ssh_identity_path).expanduser()
+
+    def effective_quant(self, tier: GPUTierConfig) -> str:
+        """Return the quant tag to download for a given tier (honoring global override)."""
+        return self.default_quant or tier.quant

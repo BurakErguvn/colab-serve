@@ -1,0 +1,68 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "colab-serve"
+version = "0.1.0"
+description = "Scale-to-zero OpenAI-compatible LLM server on Google Colab GPUs with automatic L4/A100/G4 scaling"
+readme = "README.md"
+license = "Apache-2.0"
+authors = [
+    { name = "Burak Erguven", email = "erguvenburak.dev@gmail.com" },
+]
+keywords = [
+    "google-colab",
+    "llm",
+    "openai-api",
+    "llama-cpp",
+    "gguf",
+    "qwen",
+    "gpu",
+    "scale-to-zero",
+    "opencode",
+    "ai-agents",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "httpx>=0.28.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/BurakErguvn/colab-serve"
+Repository = "https://github.com/BurakErguvn/colab-serve"
+Issues = "https://github.com/BurakErguvn/colab-serve/issues"
+
+[project.scripts]
+colab-serve = "colab_serve.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/colab_serve"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
