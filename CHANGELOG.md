@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Python 3.15 is now the minimum version.** Development, CI and the local service use Python 3.15. The bootstrap script that runs on the Colab VM still uses the Python provided by Colab.
+- **Stopping the service lets running responses finish** for up to 30 seconds (`COLAB_SERVE_GRACEFUL_SHUTDOWN_SECONDS`). Requests still waiting for a GPU get a `503` right away. The whole shutdown takes at most about 40 seconds (`COLAB_SERVE_SHUTDOWN_TIMEOUT_SECONDS`).
+- `colab-serve stop` waits up to 50 seconds for the server to answer (was 30).
+- macOS: the `launchd` service now sets `ExitTimeOut` to 45 seconds. Run `colab-serve service install` again to apply it.
+
+### Fixed
+- **Colab sessions are no longer left running when the server stops during startup, promotion or idle teardown** ([#12](https://github.com/BurakErguvn/colab-serve/issues/12)). If Colab has not answered an allocation request when the shutdown time runs out, the server logs an error that names the session; check `colab sessions` in that case.
+- Stopping the `systemd` service no longer cuts the SSH tunnel under a running response.
+- Cancelling a `/admin/prewarm` request no longer leaves the server stuck in the `starting` state.
+- A failing `colab stop` or `colab usage` call no longer leaves the server stuck in the `stopping` state.
 
 ## [0.2.1] - 2026-12-11
 

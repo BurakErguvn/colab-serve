@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import enum
 import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, AsyncIterator, Coroutine
 
 from colab_serve.colab_driver import (
     BootstrapResult,
@@ -72,6 +73,20 @@ class _Waiter:
     estimated_ctx: int
     event: asyncio.Event = field(default_factory=asyncio.Event)
     error: Exception | None = None
+    ready_status: dict[str, Any] | None = None  # set when a start or promotion woke the waiter
+
+
+@dataclass(eq=False)
+class _OwnedSession:
+    """A Colab session from the call that creates it until its stop has finished."""
+
+    name: str
+    create_task: asyncio.Task[None] | None = None
+    stop_task: asyncio.Task[None] | None = None
+    abandoned: bool = False  # stop it as soon as creation succeeds
+    session: ActiveSession | None = None
+    stop_reason: str | None = None
+    stopped_at: float | None = None
 
 
 class ActiveLease:
@@ -132,6 +147,18 @@ class ColabRuntimeManager:
         self._quota_blocked_until: dict[str, float] = {}
         self._history: list[SessionHistoryEntry] = []
 
+        # Creating and stopping run in tasks of their own, so that cancelling a request, a
+        # transition or shutdown() never interrupts them.
+        self._owned: dict[str, _OwnedSession] = {}
+        self._unrecorded: list[_OwnedSession] = []  # detached, not in the history yet
+        self._tasks: set[asyncio.Task[Any]] = set()
+
+        self._shutdown_epoch: int = 0
+        self._shutdown_runs: list[asyncio.Task[None]] = []
+        self._shutdown_gates: set[asyncio.Timeout] = set()
+        self._closed = False  # the service is exiting; permanent
+        self._drain_deadline: float | None = None
+
     @property
     def state(self) -> RuntimeState:
         return self._state
@@ -146,9 +173,152 @@ class ColabRuntimeManager:
 
     def start_background_tasks(self) -> None:
         if self._reaper_task is None or self._reaper_task.done():
-            self._reaper_task = asyncio.create_task(
+            self._reaper_task = self._spawn(
                 self._idle_reaper_loop(), name="colab-serve-idle-reaper"
             )
+
+    def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> asyncio.Task[None]:
+        task = asyncio.create_task(coro, name=name)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    # --- Session ownership -------------------------------------------------------------------
+
+    def _begin_create(self, name: str, tier: GPUTierConfig) -> _OwnedSession:
+        owned = _OwnedSession(name)
+        self._owned[name] = owned
+
+        async def _create() -> None:
+            if owned.abandoned:
+                raise self._shutdown_error()
+            await self._backend.create_session(name, tier.colab_gpu, tier.high_mem)
+
+        def _created(task: asyncio.Task[None]) -> None:
+            owned.create_task = None
+            if task.cancelled() or task.exception() is not None:
+                self._owned.pop(name, None)
+            elif owned.abandoned:
+                self._begin_stop(owned)
+
+        owned.create_task = self._spawn(_create(), name=f"colab-serve-create-{name}")
+        owned.create_task.add_done_callback(_created)
+        return owned
+
+    def _begin_stop(self, owned: _OwnedSession) -> asyncio.Task[None]:
+        """Stop a created session in the background; later calls return the same task."""
+        if owned.stop_task is not None:
+            return owned.stop_task
+
+        async def _stop() -> None:
+            tunnel = owned.session.tunnel if owned.session is not None else None
+            try:
+                await self._backend.stop_session(owned.name, tunnel)
+            except Exception as exc:
+                logger.error(
+                    "Failed to stop Colab session %s: %s. Run `colab sessions` to check "
+                    "whether it is still running.",
+                    owned.name,
+                    exc,
+                )
+
+        def _stopped(_: asyncio.Task[None]) -> None:
+            owned.stopped_at = time.time()
+            self._owned.pop(owned.name, None)
+
+        owned.stop_task = self._spawn(_stop(), name=f"colab-serve-stop-{owned.name}")
+        owned.stop_task.add_done_callback(_stopped)
+        return owned.stop_task
+
+    def _abandon(self, owned: _OwnedSession) -> None:
+        """Stop a session now, or right after its running creation succeeds."""
+        owned.abandoned = True
+        if owned.create_task is None:
+            self._begin_stop(owned)
+
+    def _detach_active(self, reason: str) -> _OwnedSession | None:
+        session = self._active
+        if session is None:
+            return None
+        self._active = None
+        logger.info("Stopping Colab session %s (reason=%s)...", session.session_name, reason)
+        owned = self._owned[session.session_name]
+        owned.stop_reason = reason
+        self._unrecorded.append(owned)
+        self._begin_stop(owned)
+        return owned
+
+    async def _wait_owned(self, deadline: float) -> None:
+        """Wait until every create and stop has finished, or until the deadline."""
+        while self._owned and (remaining := deadline - time.monotonic()) > 0:
+            pending = [
+                task
+                for owned in self._owned.values()
+                if (task := owned.stop_task or owned.create_task) is not None
+            ]
+            if not pending:
+                return
+            await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+
+    # --- Interrupting requests ---------------------------------------------------------------
+
+    @staticmethod
+    def _shutdown_error() -> ColabDriverError:
+        return ColabDriverError("Runtime shut down before request could start.")
+
+    def _raise_if_shut_down(self, epoch: int) -> None:
+        if self._closed or self._shutdown_runs or epoch != self._shutdown_epoch:
+            raise self._shutdown_error()
+
+    @contextlib.asynccontextmanager
+    async def _interrupted_by_shutdown(self, epoch: int) -> AsyncIterator[None]:
+        """Abort the enclosed wait with ColabDriverError once a shutdown begins."""
+        self._raise_if_shut_down(epoch)
+        gate = asyncio.timeout(None)
+        try:
+            async with gate:
+                self._shutdown_gates.add(gate)
+                try:
+                    yield
+                finally:
+                    self._shutdown_gates.discard(gate)
+        except TimeoutError:
+            if gate.expired():
+                raise self._shutdown_error() from None
+            raise
+
+    @contextlib.asynccontextmanager
+    async def _request_lock(self, epoch: int) -> AsyncIterator[None]:
+        """Hold the manager lock for a request that started in the given shutdown epoch."""
+        async with self._interrupted_by_shutdown(epoch):
+            await self._lock.acquire()
+        try:
+            self._raise_if_shut_down(epoch)
+            yield
+        finally:
+            self._lock.release()
+
+    def _interrupt(self) -> None:
+        """Fail every request, and abandon any start or promotion with its session.
+
+        Runs without awaiting and without the lock, so whoever holds the lock cannot delay it.
+        """
+        self._shutdown_epoch += 1
+        self._generation += 1
+        self._wake_all_waiters_locked(error=self._shutdown_error())
+
+        gates, self._shutdown_gates = self._shutdown_gates, set()
+        for gate in gates:
+            gate.reschedule(asyncio.get_running_loop().time())
+
+        if self._transition_task is not None:
+            self._transition_task.cancel()
+            self._transition_task = None
+
+        active_name = self._active.session_name if self._active is not None else None
+        for owned in list(self._owned.values()):
+            if owned.name != active_name:
+                self._abandon(owned)
 
     def _highest_eligible_tier(self) -> str:
         return max(
@@ -215,10 +385,11 @@ class ColabRuntimeManager:
     async def acquire(self, estimated_ctx: int = 8192) -> ActiveLease:
         """Acquire a lease to a ready Colab runtime, starting or promoting if needed."""
         highest_tier = self._highest_eligible_tier()
+        epoch = self._shutdown_epoch
 
         while True:
             waiter: _Waiter | None = None
-            async with self._lock:
+            async with self._request_lock(epoch):
                 if self._state == RuntimeState.READY and self._active is not None:
                     promote_target = self._needs_promotion(self._active, estimated_ctx)
                     if promote_target is not None:
@@ -227,26 +398,13 @@ class ColabRuntimeManager:
                         self._state = RuntimeState.PROMOTING
                         self._generation += 1
                         gen = self._generation
-                        self._transition_task = asyncio.create_task(
+                        self._transition_task = self._spawn(
                             self._run_drain_and_promote(promote_target, gen),
                             name="colab-serve-promote",
                         )
                     else:
                         if not self._active.tunnel.is_alive:
-                            logger.warning(
-                                "SSH tunnel for %s dropped; attempting reconnect...",
-                                self._active.session_name,
-                            )
-                            try:
-                                self._active.tunnel = await self._backend.open_tunnel(
-                                    self._active.session_name,
-                                    self._settings.local_tunnel_port,
-                                    self._settings.remote_port,
-                                    force=True,
-                                )
-                            except Exception as exc:
-                                logger.error("Tunnel reconnect failed: %s", exc)
-                                await self._stop_active_locked(reason="tunnel_lost")
+                            if not await self._reconnect_tunnel_locked(self._active, epoch):
                                 continue
 
                         self._in_flight += 1
@@ -264,7 +422,7 @@ class ColabRuntimeManager:
                         self._coalesce_early_event.set()
                     self._generation += 1
                     gen = self._generation
-                    self._transition_task = asyncio.create_task(
+                    self._transition_task = self._spawn(
                         self._run_coalesce_and_start(gen),
                         name="colab-serve-coalesce-start",
                     )
@@ -289,6 +447,36 @@ class ColabRuntimeManager:
             if waiter.error is not None:
                 raise waiter.error
 
+    async def _reconnect_tunnel_locked(self, session: ActiveSession, epoch: int) -> bool:
+        """Reopen a dropped tunnel. Returns False if the session had to be stopped instead."""
+        logger.warning(
+            "SSH tunnel for %s dropped; attempting reconnect...",
+            session.session_name,
+        )
+        try:
+            tunnel = await self._backend.open_tunnel(
+                session.session_name,
+                self._settings.local_tunnel_port,
+                self._settings.remote_port,
+                force=True,
+            )
+        except Exception as exc:
+            logger.error("Tunnel reconnect failed: %s", exc)
+            async with self._interrupted_by_shutdown(epoch):
+                await self._stop_active_locked(reason="tunnel_lost")
+            return False
+
+        if self._active is session:
+            session.tunnel = tunnel
+        else:
+            # shutdown() does not wait for the lock: it stopped the session in the meantime.
+            try:
+                await tunnel.close()
+            except Exception as exc:
+                logger.warning("Failed to close tunnel of %s: %s", session.session_name, exc)
+        self._raise_if_shut_down(epoch)
+        return True
+
     async def _release_lease(self) -> None:
         async with self._lock:
             self._in_flight = max(0, self._in_flight - 1)
@@ -301,20 +489,6 @@ class ColabRuntimeManager:
             waiter.error = error
             waiter.event.set()
         self._waiters.clear()
-
-    async def _cleanup_stray_session(self, session: ActiveSession) -> None:
-        logger.warning(
-            "Cleaning up superseded session %s after generation change.",
-            session.session_name,
-        )
-        try:
-            await session.tunnel.close()
-        except Exception as exc:
-            logger.warning("Failed to close superseded tunnel %s: %s", session.session_name, exc)
-        try:
-            await self._backend.stop_session(session.session_name)
-        except Exception as exc:
-            logger.warning("Failed to stop superseded session %s: %s", session.session_name, exc)
 
     async def _run_coalesce_and_start(self, gen: int) -> None:
         try:
@@ -341,28 +515,9 @@ class ColabRuntimeManager:
                 max_ctx,
                 desired_tier,
             )
-            session = await self._provision_with_fallback(desired_tier)
-
-            superseded = False
-            async with self._lock:
-                if gen != self._generation:
-                    superseded = True
-                else:
-                    self._active = session
-                    self._state = RuntimeState.READY
-                    self._last_activity = time.monotonic()
-                    self._wake_all_waiters_locked(error=None)
-            if superseded:
-                await self._cleanup_stray_session(session)
-        except asyncio.CancelledError:
-            raise
+            await self._provision_and_activate(desired_tier, gen)
         except Exception as exc:
-            logger.exception("Cold-start provisioning failed: %s", exc)
-            async with self._lock:
-                if gen == self._generation:
-                    self._active = None
-                    self._state = RuntimeState.STOPPED
-                    self._wake_all_waiters_locked(error=exc)
+            await self._fail_transition("Cold-start provisioning", exc, gen)
 
     async def _run_drain_and_promote(self, initial_target: str, gen: int) -> None:
         try:
@@ -420,30 +575,42 @@ class ColabRuntimeManager:
                 )
                 self._state = RuntimeState.STARTING
 
-            session = await self._provision_with_fallback(target)
-
-            superseded = False
-            async with self._lock:
-                if gen != self._generation:
-                    superseded = True
-                else:
-                    self._active = session
-                    self._state = RuntimeState.READY
-                    self._last_activity = time.monotonic()
-                    self._wake_all_waiters_locked(error=None)
-            if superseded:
-                await self._cleanup_stray_session(session)
-        except asyncio.CancelledError:
-            raise
+            await self._provision_and_activate(target, gen)
         except Exception as exc:
-            logger.exception("Promotion failed: %s", exc)
-            async with self._lock:
-                if gen == self._generation:
-                    self._active = None
-                    self._state = RuntimeState.STOPPED
-                    self._wake_all_waiters_locked(error=exc)
+            await self._fail_transition("Promotion", exc, gen)
 
-    async def _provision_with_fallback(self, desired_tier_name: str) -> ActiveSession:
+    async def _run_prewarm(self, target_tier: str, gen: int) -> None:
+        try:
+            async with self._lock:
+                await self._stop_active_locked(reason=f"prewarm_{target_tier}")
+            await self._provision_and_activate(target_tier, gen)
+        except Exception as exc:
+            await self._fail_transition("Prewarm", exc, gen)
+
+    async def _provision_and_activate(self, desired_tier: str, gen: int) -> None:
+        owned = await self._provision_with_fallback(desired_tier, gen)
+        async with self._lock:
+            if gen != self._generation:
+                self._abandon(owned)
+                return
+            self._active = owned.session
+            self._state = RuntimeState.READY
+            self._last_activity = time.monotonic()
+            waiters = list(self._waiters)
+            self._wake_all_waiters_locked(error=None)
+            status = self.get_status()
+            for waiter in waiters:
+                waiter.ready_status = status
+
+    async def _fail_transition(self, what: str, exc: Exception, gen: int) -> None:
+        logger.error("%s failed: %s", what, exc, exc_info=exc)
+        async with self._lock:
+            if gen == self._generation:
+                self._active = None
+                self._state = RuntimeState.STOPPED
+                self._wake_all_waiters_locked(error=exc)
+
+    async def _provision_with_fallback(self, desired_tier_name: str, gen: int) -> _OwnedSession:
         tier_cfg = self._settings.gpu_tiers[desired_tier_name]
         chain = [desired_tier_name] + [
             t for t in tier_cfg.fallback_tiers if t in self._settings.gpu_tiers
@@ -466,21 +633,34 @@ class ColabRuntimeManager:
                 self._settings.effective_quant(tier),
             )
             usage_before = await self._backend.get_usage()
+            if gen != self._generation:
+                raise self._shutdown_error()
+            owned = self._begin_create(session_name, tier)
+            create_task = owned.create_task
+            assert create_task is not None
+            await asyncio.wait([create_task])
             try:
-                await self._backend.create_session(session_name, tier.colab_gpu, tier.high_mem)
+                create_task.result()
             except QuotaUnavailableError as exc:
                 logger.warning("Tier %s unavailable (%s); trying fallback...", tier_name, exc)
                 self._mark_tier_quota_blocked(tier_name)
                 last_err = exc
                 continue
 
-            tunnel: TunnelHandle | None = None
             try:
                 bootstrap = await self._backend.bootstrap_server(session_name, tier)
                 tunnel = await self._backend.open_tunnel(
                     session_name,
                     self._settings.local_tunnel_port,
                     self._settings.remote_port,
+                )
+                owned.session = ActiveSession(
+                    session_name=session_name,
+                    tier=tier,
+                    bootstrap=bootstrap,
+                    tunnel=tunnel,
+                    started_at=time.time(),
+                    usage_at_start=usage_before,
                 )
                 logger.info(
                     "Session %s READY: %s (%d MiB VRAM), slots=%d, ctx=%d, dl=%.1fs, load=%.1fs",
@@ -492,20 +672,13 @@ class ColabRuntimeManager:
                     bootstrap.download_sec,
                     bootstrap.load_sec,
                 )
-                return ActiveSession(
-                    session_name=session_name,
-                    tier=tier,
-                    bootstrap=bootstrap,
-                    tunnel=tunnel,
-                    started_at=time.time(),
-                    usage_at_start=usage_before,
-                )
+                return owned
             except Exception:
                 logger.warning(
                     "Cleaning up partially provisioned session %s after startup failure.",
                     session_name,
                 )
-                await self._backend.stop_session(session_name, tunnel)
+                await asyncio.wait([self._begin_stop(owned)])
                 raise
 
         raise ColabDriverError(
@@ -513,18 +686,30 @@ class ColabRuntimeManager:
         )
 
     async def _stop_active_locked(self, reason: str) -> None:
-        session = self._active
-        if session is None:
+        owned = self._detach_active(reason)
+        if owned is None:
             return
-        self._active = None
-        logger.info("Stopping Colab session %s (reason=%s)...", session.session_name, reason)
-        await self._backend.stop_session(session.session_name, session.tunnel)
-        stopped_at = time.time()
+        # Not awaited directly: cancelling the caller must not interrupt the stop.
+        await asyncio.wait([self._begin_stop(owned)])
+        usage_after: UsageSnapshot | None = None
+        try:
+            usage_after = await self._backend.get_usage()
+        except Exception as exc:
+            # The session is gone; a failed measurement must not leave the state unfinished.
+            logger.warning("Could not measure usage after stopping %s: %r", owned.name, exc)
+        self._record_history(owned, usage_after)
+
+    def _record_history(self, owned: _OwnedSession, usage_after: UsageSnapshot | None) -> None:
+        if owned not in self._unrecorded:
+            return  # a shutdown has already recorded it
+        self._unrecorded.remove(owned)
+        session = owned.session
+        assert session is not None and owned.stop_reason is not None
+        stopped_at = owned.stopped_at or time.time()
         duration = max(0.0, stopped_at - session.started_at)
 
-        usage_after = await self._backend.get_usage()
         cu_before = session.usage_at_start.balance_cu if session.usage_at_start else None
-        cu_after = usage_after.balance_cu
+        cu_after = usage_after.balance_cu if usage_after is not None else None
         cu_delta: float | None = None
         est_rate: float | None = None
         if cu_before is not None and cu_after is not None:
@@ -539,7 +724,7 @@ class ColabRuntimeManager:
             started_at=session.started_at,
             stopped_at=stopped_at,
             duration_sec=round(duration, 1),
-            stop_reason=reason,
+            stop_reason=owned.stop_reason,
             cu_before=cu_before,
             cu_after=cu_after,
             cu_delta=cu_delta,
@@ -584,104 +769,155 @@ class ColabRuntimeManager:
     async def prewarm(self, agents: int = 1, context: int = 65536) -> dict[str, Any]:
         """Optional pre-warm endpoint for orchestrators that know load ahead of time."""
         target_tier = self.select_tier_name(max(1, agents), max(1024, context))
-        gen: int | None = None
+        epoch = self._shutdown_epoch
 
         while True:
-            waiter: _Waiter | None = None
-            async with self._lock:
+            started = False
+            async with self._request_lock(epoch):
                 if self._state == RuntimeState.READY and self._active is not None:
                     if TIER_RANK.get(self._active.tier.name, 0) >= TIER_RANK.get(target_tier, 0):
                         self._last_activity = time.monotonic()
                         return self.get_status()
+                    started = True
+                    self._generation += 1
                     if self._in_flight > 0:
-                        waiter = _Waiter(estimated_ctx=max(1024, context))
-                        self._waiters.append(waiter)
                         self._state = RuntimeState.PROMOTING
-                        self._generation += 1
-                        promote_gen = self._generation
-                        self._transition_task = asyncio.create_task(
-                            self._run_drain_and_promote(target_tier, promote_gen),
+                        self._transition_task = self._spawn(
+                            self._run_drain_and_promote(target_tier, self._generation),
                             name="colab-serve-prewarm-promote",
                         )
                     else:
-                        await self._stop_active_locked(reason=f"prewarm_{target_tier}")
-                        self._generation += 1
-                        gen = self._generation
                         self._state = RuntimeState.STARTING
-                        break
-                elif self._state in {
+                        self._transition_task = self._spawn(
+                            self._run_prewarm(target_tier, self._generation),
+                            name="colab-serve-prewarm",
+                        )
+                elif self._state not in {
                     RuntimeState.COALESCING,
                     RuntimeState.STARTING,
                     RuntimeState.PROMOTING,
                     RuntimeState.STOPPING,
                 }:
-                    waiter = _Waiter(estimated_ctx=max(1024, context))
-                    self._waiters.append(waiter)
-                else:
+                    started = True
                     self._generation += 1
-                    gen = self._generation
                     self._state = RuntimeState.STARTING
-                    break
+                    self._transition_task = self._spawn(
+                        self._run_prewarm(target_tier, self._generation),
+                        name="colab-serve-prewarm",
+                    )
+                waiter = _Waiter(estimated_ctx=max(1024, context))
+                self._waiters.append(waiter)
 
-            assert waiter is not None
             await waiter.event.wait()
             if waiter.error is not None:
                 raise waiter.error
+            if started and waiter.ready_status is not None:
+                # Done even if only a smaller tier was available; do not start a second GPU.
+                self._raise_if_shut_down(epoch)
+                return waiter.ready_status
 
-        assert gen is not None
-        try:
-            session = await self._provision_with_fallback(target_tier)
-        except Exception as exc:
-            async with self._lock:
-                if gen == self._generation:
-                    self._state = RuntimeState.STOPPED
-                    self._wake_all_waiters_locked(error=exc)
-            raise
+    def begin_drain(self) -> None:
+        """Start the service exit: take no new work, but let running responses finish.
 
-        superseded = False
-        async with self._lock:
-            if gen != self._generation:
-                superseded = True
-            else:
-                self._active = session
-                self._state = RuntimeState.READY
-                self._last_activity = time.monotonic()
-                self._wake_all_waiters_locked(error=None)
-                status = self.get_status()
-        if superseded:
-            await self._cleanup_stray_session(session)
-            async with self._lock:
-                return self.get_status()
-        return status
+        Must be called inside the event loop. `shutdown(final=True)` completes the exit and
+        shares the deadline that is set here.
+        """
+        if self._drain_deadline is not None:
+            return
+        self._drain_deadline = time.monotonic() + self._settings.shutdown_timeout_seconds
+        self._closed = True
+        self._interrupt()
+        if self._active is not None:
+            self._state = RuntimeState.READY
+        else:
+            self._state = RuntimeState.STOPPING if self._owned else RuntimeState.STOPPED
 
-    async def shutdown(self, reason: str = "manual_shutdown") -> None:
-        """Stop background tasks and tear down any active Colab session immediately."""
-        async with self._lock:
-            self._generation += 1
+    async def shutdown(self, reason: str = "manual_shutdown", *, final: bool = False) -> None:
+        """Stop every Colab session and fail waiting requests, within the shutdown budget.
 
-        if self._reaper_task is not None and not self._reaper_task.done():
+        `final=True` is for the exit of the service: the manager accepts no work afterwards.
+        """
+        deadline = time.monotonic() + self._settings.shutdown_timeout_seconds
+        if final:
+            self._closed = True
+            if self._drain_deadline is not None:
+                deadline = self._drain_deadline
+
+        self._interrupt()
+        if self._reaper_task is not None:
             self._reaper_task.cancel()
-            try:
-                await self._reaper_task
-            except asyncio.CancelledError:
-                pass
             self._reaper_task = None
+        self._state = RuntimeState.STOPPING
+        self._detach_active(reason)
 
-        if self._transition_task is not None and not self._transition_task.done():
-            self._transition_task.cancel()
-            try:
-                await self._transition_task
-            except asyncio.CancelledError:
-                pass
-            self._transition_task = None
+        run = self._spawn(
+            self._finish_shutdown(deadline, final, list(self._shutdown_runs)),
+            name="colab-serve-shutdown",
+        )
+        self._shutdown_runs.append(run)
+        # Cancelling the caller does not stop the shutdown itself.
+        await asyncio.shield(run)
 
-        async with self._lock:
-            self._state = RuntimeState.STOPPING
-            await self._stop_active_locked(reason=reason)
+    async def _finish_shutdown(
+        self, deadline: float, final: bool, earlier_runs: list[asyncio.Task[None]]
+    ) -> None:
+        try:
+            await self._wait_owned(deadline)
+            overran = bool(self._owned)
+            if overran:
+                logger.error(
+                    "Shutdown budget of %.1fs ran out before these Colab sessions were stopped: "
+                    "%s. Run `colab sessions` and stop any that are still running.",
+                    self._settings.shutdown_timeout_seconds,
+                    ", ".join(self._owned),
+                )
+                if final:
+                    # A create that succeeds despite the cancel starts one more stop. Cancel that
+                    # early enough for its process to be gone when the extra second is over.
+                    deadline = time.monotonic() + 1.0
+                    self._cancel_owned()
+                    await self._wait_owned(deadline - 0.2)
+                    self._cancel_owned()
+                    await self._wait_owned(deadline)
+            elif earlier_runs:
+                # An overlapping shutdown may still be measuring usage.
+                remaining = max(0.0, deadline - time.monotonic())
+                await asyncio.wait(earlier_runs, timeout=remaining)
+
+            unrecorded = list(self._unrecorded)
+            if unrecorded:
+                usage = None if overran else await self._measure_final_usage(deadline)
+                for owned in unrecorded:
+                    self._record_history(owned, usage)
+
+            if final:
+                # Let cancelled steps kill their child processes before the service exits.
+                cancelled = self._tasks - set(self._shutdown_runs)
+                timeout = min(1.0, deadline - time.monotonic())
+                if cancelled and timeout > 0:
+                    await asyncio.wait(cancelled, timeout=timeout)
+        finally:
             self._state = RuntimeState.STOPPED
-            self._wake_all_waiters_locked(
-                error=ColabDriverError("Runtime shut down before request could start.")
-            )
+            current = asyncio.current_task()
+            self._shutdown_runs = [run for run in self._shutdown_runs if run is not current]
+
+    def _cancel_owned(self) -> None:
+        for owned in self._owned.values():
+            task = owned.stop_task or owned.create_task
+            if task is not None:
+                task.cancel()
+
+    async def _measure_final_usage(self, deadline: float) -> UsageSnapshot | None:
+        timeout = min(
+            self._settings.shutdown_usage_timeout_seconds, deadline - time.monotonic()
+        )
+        if timeout <= 0:
+            return None
+        try:
+            return await asyncio.wait_for(self._backend.get_usage(), timeout=timeout)
+        except Exception as exc:
+            logger.warning("Could not measure usage during shutdown: %r", exc)
+            return None
 
     def get_status(self) -> dict[str, Any]:
         idle_elapsed = round(max(0.0, time.monotonic() - self._last_activity), 1)

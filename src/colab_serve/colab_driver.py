@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
+import os
 import re
 import shlex
+import shutil
+import signal
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -19,6 +23,27 @@ from colab_serve.config import GPUTierConfig, Settings
 from colab_serve.remote_bootstrap import render_bootstrap_script
 
 logger = logging.getLogger(__name__)
+
+# Service managers and Ctrl+C also signal our child processes. Ignored signals survive exec, so
+# the child outlives them and keeps its PID. `preexec_fn` has no such effect under uvloop.
+_IGNORE_STOP_SIGNALS = ("/bin/sh", "-c", 'trap "" TERM INT; exec "$@"', "sh")
+
+
+def _shielded_cmd(cmd: list[str]) -> list[str]:
+    """Wrap `cmd` so that SIGTERM and SIGINT do not interrupt it."""
+    if shutil.which(cmd[0]) is None:
+        # Without the wrapper the spawn itself fails like this; keep it that way.
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), cmd[0])
+    return [*_IGNORE_STOP_SIGNALS, *cmd]
+
+
+async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    await proc.wait()
 
 
 class ColabDriverError(RuntimeError):
@@ -80,12 +105,18 @@ class TunnelHandle:
         if self.process is None:
             return
         if self.process.returncode is None:
-            self.process.terminate()
+            # The tunnel ignores SIGTERM (see _IGNORE_STOP_SIGNALS); SIGHUP ends it at once.
+            try:
+                self.process.send_signal(signal.SIGHUP)
+            except ProcessLookupError:
+                pass
             try:
                 await asyncio.wait_for(self.process.wait(), timeout=5.0)
             except asyncio.TimeoutError:
-                self.process.kill()
-                await self.process.wait()
+                await _kill_and_reap(self.process)
+            except asyncio.CancelledError:
+                await _kill_and_reap(self.process)
+                raise
 
 
 @runtime_checkable
@@ -182,11 +213,12 @@ class ColabCLIBackend:
         args: list[str],
         *,
         timeout: float | None = 60.0,
+        ignore_stop_signals: bool = False,
     ) -> tuple[int, str, str]:
         cmd = self._base_cmd() + args
         logger.debug("Running command: %s", " ".join(cmd))
         proc = await asyncio.create_subprocess_exec(
-            *cmd,
+            *(_shielded_cmd(cmd) if ignore_stop_signals else cmd),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -197,9 +229,11 @@ class ColabCLIBackend:
             else:
                 stdout_b, stderr_b = await proc.communicate()
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            await _kill_and_reap(proc)
             raise ColabDriverError(f"Command timed out after {timeout}s: {' '.join(cmd)}")
+        except BaseException:
+            await _kill_and_reap(proc)
+            raise
 
         stdout = stdout_b.decode("utf-8", errors="replace")
         stderr = stderr_b.decode("utf-8", errors="replace")
@@ -238,7 +272,6 @@ class ColabCLIBackend:
                 if text:
                     logger.info("[remote] %s", text)
                 if _is_auth_prompt(text):
-                    proc.kill()
                     raise AuthRequiredError(
                         "colab-cli is not authenticated. Run `colab whoami` once interactively in your terminal."
                     )
@@ -250,9 +283,11 @@ class ColabCLIBackend:
             else:
                 await _consume()
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            await _kill_and_reap(proc)
             raise ColabDriverError(f"Command timed out after {timeout}s: {' '.join(cmd)}")
+        except BaseException:
+            await _kill_and_reap(proc)
+            raise
 
         return proc.returncode or 0, "\n".join(lines)
 
@@ -304,7 +339,9 @@ class ColabCLIBackend:
             args.append("--high-mem")
         try:
             code, stdout, stderr = await self._run_colab(
-                args, timeout=self._settings.allocation_timeout_seconds
+                args,
+                timeout=self._settings.allocation_timeout_seconds,
+                ignore_stop_signals=True,
             )
         except ColabDriverError as exc:
             if "timed out" in str(exc).lower():
@@ -456,7 +493,7 @@ class ColabCLIBackend:
             remote_port,
         )
         proc = await asyncio.create_subprocess_exec(
-            *ssh_cmd,
+            *_shielded_cmd(ssh_cmd),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -471,21 +508,25 @@ class ColabCLIBackend:
         )
 
         deadline = time.monotonic() + 30.0
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            while time.monotonic() < deadline:
-                if proc.returncode is not None:
-                    stderr_b = await proc.stderr.read() if proc.stderr else b""
-                    raise ColabDriverError(
-                        f"SSH tunnel exited prematurely (code={proc.returncode}): "
-                        f"{stderr_b.decode('utf-8', errors='replace').strip()}"
-                    )
-                try:
-                    resp = await client.get(f"{base_url}/health")
-                    if resp.status_code == 200:
-                        return handle
-                except httpx.HTTPError:
-                    pass
-                await asyncio.sleep(0.5)
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                while time.monotonic() < deadline:
+                    if proc.returncode is not None:
+                        stderr_b = await proc.stderr.read() if proc.stderr else b""
+                        raise ColabDriverError(
+                            f"SSH tunnel exited prematurely (code={proc.returncode}): "
+                            f"{stderr_b.decode('utf-8', errors='replace').strip()}"
+                        )
+                    try:
+                        resp = await client.get(f"{base_url}/health")
+                        if resp.status_code == 200:
+                            return handle
+                    except httpx.HTTPError:
+                        pass
+                    await asyncio.sleep(0.5)
+        except BaseException:
+            await _kill_and_reap(proc)
+            raise
 
         await handle.close()
         raise ColabDriverError(f"SSH tunnel did not become ready on {base_url}/health within 30s.")
@@ -496,9 +537,14 @@ class ColabCLIBackend:
         tunnel: TunnelHandle | None = None,
     ) -> None:
         if tunnel is not None:
-            await tunnel.close()
+            try:
+                await tunnel.close()
+            except Exception as exc:
+                logger.warning("Failed to close the SSH tunnel of %s: %s", session_name, exc)
         try:
-            code, stdout, stderr = await self._run_colab(["stop", "-s", session_name], timeout=30.0)
+            code, stdout, stderr = await self._run_colab(
+                ["stop", "-s", session_name], timeout=30.0, ignore_stop_signals=True
+            )
             if code != 0:
                 logger.warning(
                     "colab stop -s %s returned %d: %s",

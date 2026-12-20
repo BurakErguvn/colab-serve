@@ -54,8 +54,10 @@ def create_app(
         try:
             yield
         finally:
-            await http_client.aclose()
-            await manager.shutdown(reason="server_exit")
+            try:
+                await manager.shutdown(reason="server_exit", final=True)
+            finally:
+                await http_client.aclose()
 
     app = FastAPI(
         title="colab-serve",

@@ -105,6 +105,7 @@ def render_launchd_plist(
         "WorkingDirectory": str(working_dir),
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},
+        "ExitTimeOut": 45,
         "EnvironmentVariables": {"PATH": env_path},
         "StandardOutPath": str(log_path),
         "StandardErrorPath": str(log_path),

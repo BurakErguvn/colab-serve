@@ -51,6 +51,12 @@ class Settings(BaseSettings):
     quota_cooldown_seconds: float = 900.0
     allocation_timeout_seconds: float | None = 180.0
 
+    # Stopping the service. Both waits start at the stop signal and share one deadline, which has
+    # to stay 5s below the service manager's stop timeout (45s, see service.py).
+    graceful_shutdown_seconds: int = Field(default=30, ge=0)
+    shutdown_timeout_seconds: float = Field(default=40.0, gt=0, allow_inf_nan=False)
+    shutdown_usage_timeout_seconds: float = Field(default=5.0, ge=0, allow_inf_nan=False)
+
     colab_binary: str = "colab"
     colab_auth: Literal["oauth2", "adc"] = "oauth2"
     colab_config_path: str | None = None
