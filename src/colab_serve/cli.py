@@ -7,11 +7,13 @@ import asyncio
 import json
 import logging
 import shutil
+import socket
 import sys
-from typing import Sequence
+from typing import Callable, Sequence
 
 import httpx
 import uvicorn
+from uvicorn.config import STARTUP_FAILURE
 
 from colab_serve import __version__
 from colab_serve.catalog import MODEL_PRESETS
@@ -159,6 +161,18 @@ def _cmd_check(settings: Settings) -> int:
     return asyncio.run(_run_checks())
 
 
+class _DrainingServer(uvicorn.Server):
+    """uvicorn server that reports the start of its shutdown before waiting for open requests."""
+
+    def __init__(self, config: uvicorn.Config, on_shutdown: Callable[[], None]) -> None:
+        super().__init__(config)
+        self._on_shutdown = on_shutdown
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        self._on_shutdown()
+        await super().shutdown(sockets=sockets)
+
+
 def _cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
     if args.host:
         settings.host = args.host
@@ -175,13 +189,24 @@ def _cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
     app = create_app(settings=settings)
-    uvicorn.run(
+    # Keep 10s of the shutdown budget for closing the tunnel and stopping the Colab session.
+    graceful_seconds = min(
+        settings.graceful_shutdown_seconds,
+        max(0, int(settings.shutdown_timeout_seconds - 10)),
+    )
+    config = uvicorn.Config(
         app,
         host=settings.host,
         port=settings.port,
         log_level="debug" if args.debug else "info",
+        timeout_graceful_shutdown=graceful_seconds,
     )
-    return 0
+    server = _DrainingServer(config, on_shutdown=lambda: app.state.manager.begin_drain())
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    return 0 if server.started else STARTUP_FAILURE
 
 
 def _cmd_status(settings: Settings) -> int:
@@ -202,7 +227,9 @@ def _cmd_stop(args: argparse.Namespace, settings: Settings) -> int:
     headers = {"Authorization": f"Bearer {settings.api_key}"} if settings.api_key else {}
     stopped_via_api = False
     try:
-        resp = httpx.post(url, headers=headers, timeout=30.0)
+        # The server may use its whole shutdown budget before it answers.
+        timeout = settings.shutdown_timeout_seconds + 10.0
+        resp = httpx.post(url, headers=headers, timeout=timeout)
         resp.raise_for_status()
         print(json.dumps(resp.json(), indent=2))
         stopped_via_api = True

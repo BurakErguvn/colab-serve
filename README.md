@@ -155,6 +155,8 @@ uv run colab-serve service restart
 uv run colab-serve service uninstall
 ```
 
+When the service stops, running responses get up to 30 seconds to finish, requests still waiting for a GPU get a `503`, and the Colab session is stopped. This takes at most about 40 seconds. If Colab does not answer in that time, the log names the session to look for in `colab sessions`.
+
 ---
 
 ## Harness Configuration
