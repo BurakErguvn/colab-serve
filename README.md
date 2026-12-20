@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/BurakErguvn/colab-serve/actions/workflows/ci.yml/badge.svg)](https://github.com/BurakErguvn/colab-serve/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.15+](https://img.shields.io/badge/python-3.15+-blue.svg)](https://www.python.org/downloads/)
 
 > **[Türkçe Dokümantasyon için tıklayın (README_TR.md)](README_TR.md)**
 
@@ -50,7 +50,7 @@ Your coding harness never needs to know whether `L4`, `A100`, or `G4` is running
 ## Prerequisites
 
 - **Linux or macOS** with `ssh` and an SSH key (e.g. `~/.ssh/id_ed25519` — generate one with `ssh-keygen -t ed25519` if missing).
-- **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/).
+- [`uv`](https://docs.astral.sh/uv/) and **Python 3.15+** (`uv` downloads it automatically if it is missing).
 - Official **[`google-colab-cli`](https://github.com/googlecolab/google-colab-cli)** installed (`uv tool install google-colab-cli`) and a Google Colab plan with GPU compute units (e.g. Colab Pro / Google AI Pro / Ultra).
 
 ---

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/BurakErguvn/colab-serve/actions/workflows/ci.yml/badge.svg)](https://github.com/BurakErguvn/colab-serve/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.15+](https://img.shields.io/badge/python-3.15+-blue.svg)](https://www.python.org/downloads/)
 
 > **[Read in English (README.md)](README.md)**
 
@@ -50,7 +50,7 @@ OpenCode, Pi veya orkestratörünüz arka planda `L4`, `A100` ya da `G4` çalı�
 ## Gereksinimler
 
 - **Linux veya macOS**, `ssh` istemcisi ve bir SSH anahtarı (ör. `~/.ssh/id_ed25519`, yoksa `ssh-keygen -t ed25519` ile oluşturabilirsiniz).
-- **Python 3.11+** ve [`uv`](https://docs.astral.sh/uv/).
+- [`uv`](https://docs.astral.sh/uv/) ve **Python 3.15+** (yoksa `uv` kendisi indirir).
 - Resmi **[`google-colab-cli`](https://github.com/googlecolab/google-colab-cli)** (`uv tool install google-colab-cli`) ve GPU kredisi bulunan bir Google Colab hesabı (Colab Pro / Google AI Pro / Ultra).
 
 ---
