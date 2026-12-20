@@ -37,16 +37,12 @@ def _shielded_cmd(cmd: list[str]) -> list[str]:
     return [*_IGNORE_STOP_SIGNALS, *cmd]
 
 
-def _kill(proc: asyncio.subprocess.Process) -> None:
+async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is None:
         try:
             proc.kill()
         except ProcessLookupError:
             pass
-
-
-async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
-    _kill(proc)
     await proc.wait()
 
 
@@ -119,7 +115,7 @@ class TunnelHandle:
             except asyncio.TimeoutError:
                 await _kill_and_reap(self.process)
             except asyncio.CancelledError:
-                _kill(self.process)
+                await _kill_and_reap(self.process)
                 raise
 
 

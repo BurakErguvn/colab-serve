@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Coroutine
 
 import httpx
@@ -21,7 +22,9 @@ import pytest
 import uvicorn
 
 import colab_serve.cli as cli
-from colab_serve.colab_driver import ColabCLIBackend, TunnelHandle
+import colab_serve.colab_driver as colab_driver
+from colab_serve.colab_driver import ColabCLIBackend, ColabDriverError, TunnelHandle
+from colab_serve.scheduler import ColabRuntimeManager
 from colab_serve.service import render_launchd_plist, render_systemd_unit
 from tests.shutdown_fakes import FakeCommands, free_port, is_alive, make_settings
 
@@ -124,6 +127,80 @@ def test_tunnel_survives_the_service_signal_and_closes_at_once(fake, run):
         assert is_alive(pid)
         await asyncio.wait_for(handle.close(), 2)
         assert not is_alive(pid)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("during", ["close", "open_timeout"])
+def test_cancelled_tunnel_close_reaps_the_process(fake, run, monkeypatch, during):
+    # This `ssh` ignores SIGHUP, so close() is still waiting for it when it is cancelled.
+    (fake.ssh_dir / "ssh").write_text(
+        "#!/bin/sh\ntrap '' HUP\n"
+        f"""echo '{{"event": "start", "cmd": "tunnel", "pid": '$$'}}' >> '{fake.root}/calls.jsonl'\n"""
+        "exec sleep 60\n"
+    )
+    skipped = 0.0
+    clock = SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + skipped)
+    monkeypatch.setattr(colab_driver, "time", clock)
+    original_close = TunnelHandle.close
+
+    async def scenario() -> None:
+        nonlocal skipped
+        closing = asyncio.Event()
+
+        async def close(self: TunnelHandle) -> None:
+            closing.set()
+            await original_close(self)
+
+        monkeypatch.setattr(TunnelHandle, "close", close)
+        if during == "open_timeout":
+            opening = make_backend(fake).open_tunnel("s1", free_port(), 18080)
+            task = asyncio.ensure_future(opening)
+            pid = await fake.started("tunnel")
+            skipped = 31.0
+        else:
+            process = await asyncio.create_subprocess_exec("ssh")
+            pid = await fake.started("tunnel")
+            task = asyncio.ensure_future(TunnelHandle(1, 1, "", process).close())
+        await asyncio.wait_for(closing.wait(), 5)
+        await asyncio.sleep(0.05)
+        assert is_alive(pid)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert not is_alive(pid)
+
+    run(scenario())
+
+
+def test_final_shutdown_kills_a_stop_that_starts_in_the_extra_second(fake, run):
+    class LateBackend(ColabCLIBackend):
+        async def create_session(self, session_name: str, gpu: str, high_mem: bool) -> None:
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                pass  # `colab new` finished just before it would have been killed
+
+    async def scenario() -> None:
+        settings = make_settings(
+            colab_binary=str(fake.colab),
+            shutdown_timeout_seconds=0.3,
+            shutdown_usage_timeout_seconds=0,
+        )
+        manager = ColabRuntimeManager(settings, LateBackend(settings))
+        fake.hold("stop")
+        request = asyncio.ensure_future(manager.acquire())
+        while not manager._owned:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        began = time.monotonic()
+        await manager.shutdown(final=True)
+        elapsed = time.monotonic() - began
+        (pid,) = fake.pids("stop")
+        assert not is_alive(pid)
+        assert elapsed <= 0.3 + 1.0 + 0.1
+        with pytest.raises(ColabDriverError):
+            await request
 
     run(scenario())
 

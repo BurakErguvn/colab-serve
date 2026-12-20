@@ -872,10 +872,13 @@ class ColabRuntimeManager:
                     ", ".join(self._owned),
                 )
                 if final:
+                    # A create that succeeds despite the cancel starts one more stop. Cancel that
+                    # early enough for its process to be gone when the extra second is over.
                     deadline = time.monotonic() + 1.0
                     self._cancel_owned()
-                    await self._wait_owned(deadline)
+                    await self._wait_owned(deadline - 0.2)
                     self._cancel_owned()
+                    await self._wait_owned(deadline)
             elif earlier_runs:
                 # An overlapping shutdown may still be measuring usage.
                 remaining = max(0.0, deadline - time.monotonic())
