@@ -140,7 +140,18 @@ def test_cancelled_tunnel_close_reaps_the_process(fake, run, monkeypatch, during
         "exec sleep 60\n"
     )
     skipped = 0.0
-    clock = SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + skipped)
+    deadline_set = False
+
+    def monotonic() -> float:
+        # The first call sets the deadline of open_tunnel. It must not see the skipped time, and
+        # the process may report its start before that call.
+        nonlocal deadline_set
+        if not deadline_set:
+            deadline_set = True
+            return time.monotonic()
+        return time.monotonic() + skipped
+
+    clock = SimpleNamespace(time=time.time, monotonic=monotonic)
     monkeypatch.setattr(colab_driver, "time", clock)
     original_close = TunnelHandle.close
 
