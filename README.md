@@ -209,6 +209,10 @@ Starting a GPU takes minutes. With `"stream": true`, the client gets an SSE comm
 
 The first comment starts the response with status 200. If no GPU can be allocated after that, the error arrives inside the stream as `data: {"error": {"message": "503 ...", "code": 503, ...}}`. The OpenAI libraries raise `APIError` for it while you read the stream and do not retry, so scripts should catch it there. Set `COLAB_SERVE_SSE_KEEPALIVE_SECONDS=0` to turn the comments off and always get a normal HTTP status.
 
+### When a Client Disconnects
+
+A request whose client disconnects, with or without `"stream": true`, stops counting at once: it leaves the queue, or its connection to the model is closed. If nobody else is waiting, no GPU is requested and a running GPU is not replaced by a larger one. A GPU that Colab has already been asked for still starts, so that a retry finds it ready, and stops after the idle timeout if nobody uses it. A disconnected `/admin/prewarm` call keeps going.
+
 ---
 
 ## Configuration

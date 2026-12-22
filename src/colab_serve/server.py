@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -39,7 +39,7 @@ class PrewarmRequest(BaseModel):
 
 
 async def _next_item(output: asyncio.Queue[Any], deadline: float | None) -> Any:
-    """Wait for the next item of a relay task. Every wait of a streaming request happens here.
+    """Wait for the next item of a relay task. Every wait of a forwarded request happens here.
 
     Raises TimeoutError at the deadline (event loop time), which loses no item and leaves the
     task undisturbed, and asyncio.QueueShutDown once the task is done and all items are taken.
@@ -87,11 +87,13 @@ class _RelayResponse(StreamingResponse):
     def __init__(
         self,
         relay: asyncio.Task[Response | None],
+        cancel_relay: Callable[[], None],
         output: asyncio.Queue[Any],
         keepalive_seconds: float,
         answer: httpx.Response | None,
     ) -> None:
         self._relay = relay
+        self._cancel_relay = cancel_relay
         self._output = output
         self._keepalive_seconds = keepalive_seconds
         self._answered = answer is not None
@@ -111,7 +113,7 @@ class _RelayResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             # Not in _body(): it never runs if the client is gone before the first chunk.
-            self._relay.cancel()
+            self._cancel_relay()
 
     def _deadline(self) -> float | None:
         if self._keepalive_seconds <= 0:
@@ -251,55 +253,13 @@ def create_app(
         finally:
             _begin_release(lease)
 
-    async def _stream_upstream(
+    async def _post_upstream(
         http_client: httpx.AsyncClient,
         endpoint_path: str,
         upstream_payload: dict[str, Any],
         estimated_ctx: int,
     ) -> Response:
-        output: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
-        relay = asyncio.create_task(
-            _relay_upstream(http_client, endpoint_path, upstream_payload, estimated_ctx, output),
-            name="colab-serve-relay",
-        )
-
-        def _finished(_: asyncio.Task[Response | None]) -> None:
-            output.shutdown()
-            # Logged here because the client may be gone, and then nobody asks for the result.
-            exc = None if relay.cancelled() else relay.exception()
-            if exc is not None and not isinstance(exc, HTTPException):
-                logger.error("Unexpected error in a streaming request", exc_info=exc)
-
-        relay.add_done_callback(_finished)
-
-        interval = cfg.sse_keepalive_seconds
-        deadline = asyncio.get_running_loop().time() + interval if interval > 0 else None
-        answer: httpx.Response | None = None
-        try:
-            answer = await _next_item(output, deadline)
-        except TimeoutError:
-            pass  # start the stream without an answer
-        except asyncio.QueueShutDown:
-            error_response = relay.result()  # raises if there was no answer at all
-            assert error_response is not None
-            return error_response
-        except BaseException:
-            relay.cancel()
-            raise
-        return _RelayResponse(relay, output, interval, answer)
-
-    async def _forward_upstream(
-        request: Request,
-        endpoint_path: str,
-        upstream_payload: dict[str, Any],
-        estimated_ctx: int,
-    ) -> Response:
-        http_client: httpx.AsyncClient = request.app.state.http_client
-        if upstream_payload.get("stream", False):
-            return await _stream_upstream(
-                http_client, endpoint_path, upstream_payload, estimated_ctx
-            )
-
+        """Relay task of a request without streaming: it returns the complete answer."""
         lease = await _acquire(estimated_ctx)
         try:
             resp = await http_client.post(
@@ -313,7 +273,68 @@ def create_app(
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail=f"Upstream error: {exc}") from exc
         finally:
-            await lease.release()
+            _begin_release(lease)
+
+    async def _forward_upstream(
+        request: Request,
+        endpoint_path: str,
+        upstream_payload: dict[str, Any],
+        estimated_ctx: int,
+    ) -> Response:
+        http_client: httpx.AsyncClient = request.app.state.http_client
+        output: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
+        args = (http_client, endpoint_path, upstream_payload, estimated_ctx)
+        interval = 0.0
+        if upstream_payload.get("stream", False):
+            interval = cfg.sse_keepalive_seconds
+            relay = asyncio.create_task(_relay_upstream(*args, output), name="colab-serve-relay")
+        else:
+            relay = asyncio.create_task(_post_upstream(*args), name="colab-serve-relay")
+
+        def _finished(_: asyncio.Task[Response | None]) -> None:
+            output.shutdown()
+            # Logged here because the client may be gone, and then nobody asks for the result.
+            exc = None if relay.cancelled() else relay.exception()
+            if exc is not None and not isinstance(exc, HTTPException):
+                logger.error("Unexpected error while forwarding a request", exc_info=exc)
+
+        relay.add_done_callback(_finished)
+
+        relay_cancelled = False
+
+        def _cancel_relay() -> None:
+            # Only once: a second cancel would interrupt the cleanup, and the connection to
+            # llama-server would stay open. relay.cancelling() also counts cancels inside anyio.
+            nonlocal relay_cancelled
+            if not relay_cancelled:
+                relay_cancelled = True
+                relay.cancel()
+
+        async def _cancel_if_client_leaves() -> None:
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+            _cancel_relay()
+
+        # Until the response starts. From then on, _RelayResponse listens.
+        watch = asyncio.create_task(_cancel_if_client_leaves(), name="colab-serve-watch")
+        deadline = asyncio.get_running_loop().time() + interval if interval > 0 else None
+        answer: httpx.Response | None = None
+        try:
+            answer = await _next_item(output, deadline)
+        except TimeoutError:
+            pass  # start the stream without an answer
+        except asyncio.QueueShutDown:
+            if relay.cancelled():
+                return Response(status_code=499)  # the client has left and will not see this
+            response = relay.result()  # raises if there was no answer at all
+            assert response is not None
+            return response
+        except BaseException:
+            _cancel_relay()
+            raise
+        finally:
+            watch.cancel()
+        return _RelayResponse(relay, _cancel_relay, output, interval, answer)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:

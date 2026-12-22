@@ -123,7 +123,9 @@ class Backend(LedgerBackend):
 class Call:
     """One request to the app, whose client leaves when `disconnect` is set."""
 
-    def __init__(self, app: Any, path: str, body: dict[str, Any]) -> None:
+    def __init__(
+        self, app: Any, path: str, body: dict[str, Any], leave_at_start: bool = False
+    ) -> None:
         self.messages: list[tuple[float, dict[str, Any]]] = []
         self.disconnect = asyncio.Event()
         self.started_at = time.monotonic()
@@ -137,6 +139,8 @@ class Call:
             return {"type": "http.disconnect"}
 
         async def send(message: dict[str, Any]) -> None:
+            if leave_at_start:
+                self.disconnect.set()
             await asyncio.sleep(0)
             self.messages.append((time.monotonic(), message))
 
@@ -619,8 +623,7 @@ async def test_leaving_while_the_lease_is_granted(how, interval):
 
 async def test_leaving_before_the_body_is_read():
     async with running([HEAD, SILENCE], sse_keepalive_seconds=5) as env:
-        call = env.call()
-        call.disconnect.set()
+        call = Call(env.app, CHAT, CHAT_BODY, leave_at_start=True)
         await call.finish(1)
         await env.assert_no_leak()
         assert len(env.upstream.requests) == 1

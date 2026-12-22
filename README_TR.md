@@ -209,6 +209,10 @@ GPU'nun açılması dakikalar sürer. `"stream": true` ile gelen istekte, her 10
 
 İlk yorum yanıtı 200 koduyla başlatır. Bundan sonra GPU alınamazsa hata akışın içinde gelir: `data: {"error": {"message": "503 ...", "code": 503, ...}}`. OpenAI kütüphaneleri bu durumda akış okunurken `APIError` atar ve yeniden denemez; betikler hatayı orada yakalamalıdır. Yorumları kapatıp her zaman normal HTTP kodu almak için `COLAB_SERVE_SSE_KEEPALIVE_SECONDS=0` ayarını kullanın.
 
+### İstemci Bağlantıyı Kapatınca
+
+İstemcisi kopan istek, `"stream": true` olsun ya da olmasın, hemen sayılmaz olur: sıradan çıkar ya da modele giden bağlantısı kapatılır. Bekleyen başka istek yoksa yeni GPU istenmez, çalışan GPU daha büyüğüyle değiştirilmez. Colab'dan istenmiş GPU'nun açılışı ise sürer; yeniden denediğinizde hazır olur, kimse kullanmazsa boşta kalma süresi dolunca kapanır. `/admin/prewarm` çağrısı bağlantı kopsa da devam eder.
+
 ---
 
 ## Yapılandırma
