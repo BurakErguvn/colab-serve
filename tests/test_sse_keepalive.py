@@ -633,8 +633,9 @@ async def test_leaving_before_the_body_is_read():
 )
 async def test_leaving_right_after_a_failure(how, interval, error, expected, caplog):
     """An unexpected error is still logged, and asyncio has nothing to add about any error."""
+    unreported = []  # turns in which the client left after the failure, but before its report
     async with running(sse_keepalive_seconds=interval) as env:
-        for t in range(4):
+        for t in range(6):  # event loop turns from the failing start to the leaving client
             caplog.clear()
             failing = asyncio.Event()
 
@@ -645,20 +646,25 @@ async def test_leaving_right_after_a_failure(how, interval, error, expected, cap
             env.manager.acquire = acquire
             call = env.call()
             await (until(lambda: call.signals) if interval < 1 else ticks(20))
+            (relay,) = [r for r in asyncio.all_tasks() if r.get_name() == "colab-serve-relay"]
             failing.set()
-            while asyncio.all_tasks() - env.tasks_before - env.manager._tasks - {call.task}:
-                await asyncio.sleep(0)
             await ticks(t)
             begin_leaving(call, how)
-            await asyncio.wait([call.task], timeout=1)
+            await asyncio.wait([call.task, relay], timeout=1)
             # Keep no exception in a variable: it would keep the failed task alive as well.
             _ = call.task.cancelled() or call.task.exception() is None
-            del call
+            failed = not relay.cancelled()
+            reported = any(m.get("status", 200) >= 500 for _, m in call.messages)
+            del call, relay
             gc.collect()
 
+            records = [r for r in caplog.records if r.name == "colab_serve.server"]
+            reported |= any(r.levelno == logging.WARNING for r in records)  # as an error event
+            if failed and not reported:
+                unreported.append(t)
             assert not [r.getMessage() for r in caplog.records if r.name == "asyncio"], t
-            logged = [r for r in caplog.records if r.name == "colab_serve.server" and r.exc_info]
-            assert len(logged) == expected, t
+            assert len([r for r in records if r.exc_info]) == (expected if failed else 0), t
+    assert unreported, "no turn has hit the moment that this test is about"
 
 
 @pytest.mark.parametrize("ending", ["disconnect", "cancel", "completed"])
