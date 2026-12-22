@@ -10,11 +10,13 @@ import json
 import logging
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -210,6 +212,16 @@ async def test_session_with_another_vm_script_does_not_match(fake, monkeypatch):
     monkeypatch.setattr(colab_driver, "render_bootstrap_script", lambda: script + "# new\n")
     (orphan,) = await make_backend(fake).list_sessions()
     assert orphan.tier is None
+
+
+@pytest.mark.parametrize("change", [{"colab_gpu": "A100"}, {"high_mem": True}])
+async def test_session_on_another_machine_type_does_not_match(fake, change):
+    fake.run_owner("s1")
+    tiers = make_backend(fake)._settings.gpu_tiers
+    changed = tiers["L4"].model_copy(update=change)
+    assert changed != tiers["L4"]
+    (orphan,) = await make_backend(fake, gpu_tiers={**tiers, "L4": changed}).list_sessions()
+    assert (orphan.session_name, orphan.tier) == ("s1", None)
 
 
 async def test_settings_that_do_not_reach_the_model_server_are_ignored(fake):
@@ -437,6 +449,57 @@ async def test_tunnel_avoids_a_port_that_is_in_use(fake):
     finally:
         server.shutdown()
         server.server_close()
+
+
+async def test_listener_on_all_addresses_is_noticed_where_bind_allows_it(fake, monkeypatch):
+    class BsdSocket(socket.socket):
+        def bind(self, address: Any) -> None:
+            try:
+                super().bind(address)
+            except OSError:
+                pass  # macOS lets 127.0.0.1 be bound next to a listener on 0.0.0.0
+
+    with socket.create_server(("0.0.0.0", 0)) as listener:
+        port = listener.getsockname()[1]
+        monkeypatch.setattr(
+            colab_driver, "socket", SimpleNamespace(**{**vars(socket), "socket": BsdSocket})
+        )
+        handle = await make_backend(fake).open_tunnel("s1", port, 18080)
+        assert handle.local_port != port
+        await handle.close()
+
+
+async def test_recently_closed_connections_do_not_make_a_port_look_used():
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port)) as client:
+            listener.accept()[0].close()  # closing first leaves TIME_WAIT on this port
+            assert client.recv(1) == b""
+    with socket.socket() as plain, pytest.raises(OSError):
+        plain.bind(("127.0.0.1", port))
+    assert await colab_driver._usable_local_port(port) == port
+
+
+async def test_listener_that_does_not_accept_counts_as_used_without_blocking():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(0)
+        port = listener.getsockname()[1]
+        fillers = [socket.socket() for _ in range(4)]
+        try:
+            for filler in fillers:
+                filler.setblocking(False)
+                filler.connect_ex(("127.0.0.1", port))
+            check = asyncio.create_task(colab_driver._accepts_connections(port))
+            longest, last = 0.0, time.monotonic()
+            while not check.done():
+                await asyncio.sleep(0.005)
+                longest, last = max(longest, time.monotonic() - last), time.monotonic()
+            assert await check
+            assert longest < 0.2
+        finally:
+            for filler in fillers:
+                filler.close()
 
 
 # --- The whole service ----------------------------------------------------------------------

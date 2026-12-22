@@ -201,6 +201,48 @@ async def test_new_session_waits_for_the_stop_of_an_orphan(started):
     await m.shutdown()
 
 
+@started_or_not
+async def test_new_session_waits_for_the_stops_after_a_failed_adoption(started):
+    b, m = make()
+    b.add("o1", L4)
+    b.add("o2")
+    b.fail["reconnect"] = ColabDriverError("x")
+    b.hold("stop")
+    if started:
+        m.start_background_tasks()
+    request = asyncio.create_task(m.acquire())
+    await eventually(lambda: b.n("stop") == 2)
+    await asyncio.sleep(0.05)
+    assert b.n("create") == 0
+    b.gates["stop"].set()
+    lease = await within(1, request)
+    assert b.server == {lease.session_name}
+    assert (b.n("reconnect"), b.n("stop"), b.n("create")) == (1, 2, 1)
+    await m.shutdown()
+
+
+@pytest.mark.parametrize("tier", [None, A100])
+async def test_promotion_looks_for_orphans_before_it_creates(tier):
+    b, m = make()
+    lease = await within(1, m.acquire())
+    assert lease.tier_name == "L4"
+    request = asyncio.create_task(m.prewarm(agents=4, context=32768))
+    await eventually(lambda: m.state == RuntimeState.PROMOTING)
+    b.add("o1", tier)
+    await lease.release()
+    status = await within(1, request)
+    assert status["active_session"]["tier"] == "A100"
+    assert b.server == {status["active_session"]["session_name"]}
+    if tier is None:
+        assert b.n("create") == 2
+        creates = [i for i, call in enumerate(b.calls) if call[0] == "create"]
+        assert b.calls.index(("stopped", "o1")) < creates[1]
+    else:
+        assert b.server == {"o1"}
+        assert b.n("create") == 1
+    await m.shutdown()
+
+
 async def test_failed_stop_of_an_orphan_is_repeated_but_blocks_nothing():
     b, m = make(orphan_check_seconds=0.05, idle_timeout_seconds=0.3)
     b.add("o1")

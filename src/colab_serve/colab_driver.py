@@ -231,19 +231,37 @@ def _parse_sessions_output(raw: str) -> list[tuple[str, str, str]]:
     return rows
 
 
-def _usable_local_port(preferred: int) -> int:
-    """Return the preferred port, or a free one if something already listens on it.
+async def _accepts_connections(port: int) -> bool:
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 1.0)
+    except TimeoutError:
+        return True  # a listener that is too busy to accept; a free port refuses at once
+    except OSError:
+        return False
+    # Without a listener, the system can by chance connect a socket to itself.
+    connected = writer.get_extra_info("sockname") != writer.get_extra_info("peername")
+    writer.close()
+    return connected
+
+
+async def _usable_local_port(preferred: int) -> int:
+    """Return the preferred port, or a free one if something already uses it.
 
     The tunnel of a crashed colab-serve can outlive it. Its `/health` would answer for ours.
     """
     with socket.socket() as probe:
-        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # as ssh does
+        # As ssh does; otherwise connections that were just closed would make the port look used.
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             probe.bind(("127.0.0.1", preferred))
+            in_use = False
         except OSError as exc:
-            if exc.errno != errno.EADDRINUSE:
-                return preferred  # ssh reports what is wrong with it
-            probe.bind(("127.0.0.1", 0))
+            in_use = exc.errno == errno.EADDRINUSE  # ssh reports any other problem
+    # On macOS, bind() succeeds although another process listens on all addresses.
+    if not in_use and not await _accepts_connections(preferred):
+        return preferred
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
         return int(probe.getsockname()[1])
 
 
@@ -466,8 +484,13 @@ class ColabCLIBackend:
         return env_vars
 
     def _bootstrap_digest(self, tier: GPUTierConfig) -> str:
-        """Identify what would run on a VM of this tier with the current settings."""
-        parts = [render_bootstrap_script(), *self._bootstrap_env(tier)]
+        """Identify the VM of this tier and what would run on it with the current settings."""
+        parts = [
+            tier.colab_gpu,
+            tier.high_mem,
+            render_bootstrap_script(),
+            *self._bootstrap_env(tier),
+        ]
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
     async def bootstrap_server(
@@ -555,7 +578,7 @@ class ColabCLIBackend:
         remote_port: int,
         force: bool = False,
     ) -> TunnelHandle:
-        requested_port, local_port = local_port, _usable_local_port(local_port)
+        requested_port, local_port = local_port, await _usable_local_port(local_port)
         if local_port != requested_port:
             logger.warning(
                 "Local port %d is in use; the tunnel uses %d instead.", requested_port, local_port

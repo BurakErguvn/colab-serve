@@ -216,6 +216,31 @@ async def test_ac21_an_unreadable_record_is_unsuitable(rig):
     assert_unsuitable(await listed(rig.backend()))
 
 
+def tier_table(rig) -> dict:
+    """The configured GPU tiers in the form the `gpu_tiers` setting accepts."""
+    return {name: t.model_dump() for name, t in rig.settings().gpu_tiers.items()}
+
+
+@pytest.mark.parametrize("field,value", [("high_mem", True), ("colab_gpu", "T4")])
+async def test_ac21_another_machine_for_the_tier_makes_the_session_unsuitable(rig, field, value):
+    """The same tier name pointing at another machine no longer matches the session."""
+    rig.owner("s1")
+    table = tier_table(rig)
+    assert table["L4"][field] != value
+    table["L4"][field] = value
+    assert_unsuitable(await listed(rig.backend(gpu_tiers=table)))
+
+
+async def test_ac21_the_same_tier_table_given_explicitly_keeps_the_session_suitable(rig):
+    """Spelling out the unchanged GPU tiers does not change what would be opened."""
+    rig.owner("s1")
+    found = await listed(rig.backend(gpu_tiers=tier_table(rig)))
+    assert [s.session_name for s in found] == ["s1"]
+    assert found[0].tier.name == "L4"
+    assert found[0].bootstrap is not None
+    assert found[0].started_at is not None
+
+
 async def test_ac21_unrelated_settings_keep_the_session_suitable(rig):
     """Token, idle time, name prefix and local port do not change what runs on the VM."""
     rig.owner("s1")

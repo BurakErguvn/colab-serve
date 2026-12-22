@@ -15,6 +15,7 @@ import pytest_asyncio
 from pydantic import ValidationError
 
 from colab_serve.colab_driver import ColabDriverError
+from colab_serve.config import GPUTierConfig
 from colab_serve.scheduler import RuntimeState
 from tests.spec.orphan_support import OrphanEnv, start, status_field, tier
 from tests.spec.shutdown_support import (
@@ -40,6 +41,30 @@ def start_request(oenv, m, kind):
 
 async def release(lease):
     await asyncio.wait_for(lease.release(), 2)
+
+
+def opening_calls(b) -> list[str]:
+    """The searches, usage measurements and creates, in the order they were made."""
+    return [op for op, _ in b.calls if op in ("list", "usage", "create")]
+
+
+def assert_search_before_create(b) -> None:
+    """One search, made before the create and before the measurement preceding it."""
+    ops = opening_calls(b)
+    assert ops.count("list") == 1 and "create" in ops, ops
+    before_create = ops[:ops.index("create")]
+    assert "usage" in before_create, ops
+    last_measurement = len(before_create) - 1 - before_create[::-1].index("usage")
+    assert ops.index("list") < last_measurement, ops
+
+
+def two_slot_sizes() -> dict:
+    """An L4 with 64K slots below an A100 with 128K slots."""
+    def make(name, slot, rank, other):
+        return GPUTierConfig(
+            name=name, colab_gpu=name, quant="Q4_K_M", parallel_slots=4, total_ctx=4 * slot,
+            max_ctx_per_slot=slot, rank=rank, fallback_tiers=[other])
+    return {"L4": make("L4", 64 * 1024, 1, "A100"), "A100": make("A100", 128 * 1024, 2, "L4")}
 
 
 # --------------------------------------------------------------------------- AC-1
@@ -68,12 +93,28 @@ async def test_ac1_start_takes_over_a_suitable_session_without_a_request(oenv):
 
 
 async def test_ac1_a_second_start_does_not_start_a_second_search_loop(oenv):
-    """Calling start_background_tasks twice still searches only once at start."""
+    """A call made after the first search has finished does not search at once again."""
     b, m = oenv.new()
     await start(m)
+    await eventually(lambda: b.n("list") == 1, 1, "first search")
+    await ticks(30)  # the first search is over
     await start(m)
     await asyncio.sleep(0.05)
     assert b.n("list") == 1
+
+
+async def test_ac1_a_second_start_does_not_raise_the_search_rate(oenv):
+    """However often it is started, there is at most one search per interval."""
+    interval = 0.1
+    b, m = oenv.new(orphan_check_seconds=interval)
+    await start(m)
+    await eventually(lambda: b.n("list") == 1, 1, "first search")
+    await asyncio.sleep(interval / 2)  # a second loop would run between the first one's turns
+    await start(m)
+    before, since = b.n("list"), time.monotonic()
+    await asyncio.sleep(0.6)
+    allowed = int((time.monotonic() - since) / interval) + 1
+    assert b.n("list") - before <= allowed
 
 
 # --------------------------------------------------------------------------- AC-2
@@ -87,6 +128,15 @@ async def test_ac2_first_request_takes_over_instead_of_creating(oenv, kind):
     assert m.active_session.session_name == "o1"
     assert b.n("create") == 0
     assert b.n("list") == 1
+    assert b.n("usage") == 0
+
+
+@pytest.mark.parametrize("kind", ["acquire", "prewarm"])
+async def test_ac2_an_opening_searches_then_measures_then_creates(oenv, kind):
+    """With nothing to take over, the search comes before the measurement and the create."""
+    b, m = oenv.new()
+    await asyncio.wait_for(start_request(oenv, m, kind), 1)
+    assert opening_calls(b) == ["list", "usage", "create"]
 
 
 async def test_ac2_an_upgrade_searches_once_before_creating(oenv):
@@ -97,6 +147,25 @@ async def test_ac2_an_upgrade_searches_once_before_creating(oenv):
     await asyncio.wait_for(m.prewarm(agents=4, context=32768), 2)
     assert b.n("list") == 2
     assert m.active_session.tier.name == "A100"
+
+
+@pytest.mark.parametrize("trigger", ["acquire", "prewarm"])
+async def test_ac2_an_upgrade_behind_a_lease_searches_before_creating(oenv, trigger):
+    """A large request that waits for a lease to end still searches before the new create."""
+    b, m = oenv.new(gpu_tiers=two_slot_sizes())
+    held = await asyncio.wait_for(m.acquire(estimated_ctx=1000), 1)
+    assert held.tier_name == "L4"
+    b.calls.clear()
+    large = 100 * 1024
+    request = oenv.spawn(m.acquire(estimated_ctx=large) if trigger == "acquire"
+                         else m.prewarm(agents=1, context=large))
+    await eventually(lambda: m.state == RuntimeState.PROMOTING, 1, "state PROMOTING")
+    assert b.n("create") == 0
+    await release(held)
+    await asyncio.wait_for(request, 2)
+    assert m.active_session.tier.name == "A100"
+    assert b.n("create") == 1
+    assert_search_before_create(b)
 
 
 async def test_ac2_falling_back_to_another_tier_does_not_search_again(oenv):
@@ -201,14 +270,17 @@ async def test_ac5_create_waits_until_the_unsuitable_session_is_stopped(oenv, st
 
 # --------------------------------------------------------------------------- AC-6
 
+@pytest.mark.parametrize("order", [("o1", "o2"), ("o2", "o1")], ids=["o1_first", "o2_first"])
 @pytest.mark.parametrize("started", [False, True], ids=["not_started", "started"])
-async def test_ac6_failed_tunnel_stops_all_and_opens_normally(oenv, started):
+async def test_ac6_failed_tunnel_stops_all_and_opens_normally(oenv, started, order):
     """If the takeover tunnel fails, no other orphan is tried and the request still succeeds."""
     b, m = oenv.new()
     b.add_orphan("o1", tier("L4"), started_at=1000)
     b.add_orphan("o2", tier("L4"), started_at=2000)
     b.fail["reconnect"] = ColabDriverError("x")
     b.hold("reconnect")
+    b.hold("stop:o1")
+    b.hold("stop:o2")
     if started:
         await start(m)
         await asyncio.wait_for(b.reached["reconnect"].wait(), 1)
@@ -216,6 +288,11 @@ async def test_ac6_failed_tunnel_stops_all_and_opens_normally(oenv, started):
     await asyncio.wait_for(b.reached["reconnect"].wait(), 1)
     await asyncio.sleep(0.02)
     b.gates["reconnect"].set()
+    await eventually(lambda: b.n("stop") >= 1, 1, "a stop after the failed tunnel")
+    for name in order:  # no create while either stop is unfinished
+        await asyncio.sleep(0.05)
+        assert b.n("create") == 0, f"created before the stop of {name} finished"
+        b.gates[f"stop:{name}"].set()
     lease = await asyncio.wait_for(req, 2)
     assert lease.session_name not in ("o1", "o2")
     assert ("reconnect", "o2") in b.calls
@@ -225,6 +302,25 @@ async def test_ac6_failed_tunnel_stops_all_and_opens_normally(oenv, started):
     assert b.server == {lease.session_name}
     assert m.get_status()["history"] == []
     await release(lease)
+
+
+async def test_ac6_a_failed_takeover_with_no_request_ends_stopped(oenv):
+    """A background takeover that fails leaves the manager stopped, with nobody waiting."""
+    b, m = oenv.new()
+    b.add_orphan("o1", tier("L4"))
+    b.fail["reconnect"] = ColabDriverError("x")
+    b.hold("reconnect")
+    await start(m)
+    await asyncio.wait_for(b.reached["reconnect"].wait(), 1)
+    assert m.state == RuntimeState.STARTING
+    b.gates["reconnect"].set()
+    await eventually(lambda: m.state == RuntimeState.STOPPED and not b.server, 1,
+                     "state STOPPED with the session stopped")
+    await ticks(30)
+    assert m.state == RuntimeState.STOPPED
+    assert m.active_session is None
+    assert b.n("create") == 0
+    assert m.get_status()["history"] == []
 
 
 # --------------------------------------------------------------------------- AC-7
@@ -347,7 +443,10 @@ async def test_ac12_prewarm_replaces_a_taken_over_session_that_is_too_small(oenv
     """A prewarm that needs a bigger GPU upgrades from the taken over one."""
     b, m = oenv.new()
     b.add_orphan("o1", tier("L4"))
-    await asyncio.wait_for(m.prewarm(agents=4, context=32768), 2)
+    status = await asyncio.wait_for(m.prewarm(agents=4, context=32768), 2)
+    assert status["active_session"]["tier"] == "A100"
+    assert m.active_session.session_name != "o1"
+    assert m.active_session.session_name in status["active_session"].values()
     assert m.active_session.tier.name == "A100"
     assert b.calls.count(("stop", "o1")) == 1
     assert b.n("create") == 1
@@ -359,7 +458,9 @@ async def test_ac12_prewarm_keeps_a_taken_over_session_that_is_big_enough(oenv):
     """A prewarm is satisfied by a taken over session of the required tier."""
     b, m = oenv.new()
     b.add_orphan("o1", tier("A100"))
-    await asyncio.wait_for(m.prewarm(agents=4, context=32768), 2)
+    status = await asyncio.wait_for(m.prewarm(agents=4, context=32768), 2)
+    assert status["active_session"]["tier"] == "A100"
+    assert "o1" in status["active_session"].values()
     assert m.active_session.session_name == "o1"
     assert b.n("create") == 0
     assert b.n("stop") == 0
@@ -545,7 +646,7 @@ async def test_ac16_shutdown_at_every_point_loses_no_session(oenv):
 # --------------------------------------------------------------------------- AC-17
 
 async def test_ac17_a_session_left_by_a_broken_tunnel_is_stopped_again(oenv):
-    """A session whose tunnel broke and whose stop failed is stopped on the next search."""
+    """A session whose tunnel broke and whose stop failed is stopped again, not reused."""
     b, m = oenv.new(orphan_check_seconds=0.03)
     lease = await lease_of(m)
     name = lease.session_name
@@ -553,11 +654,17 @@ async def test_ac17_a_session_left_by_a_broken_tunnel_is_stopped_again(oenv):
     m.active_session.tunnel.process = DeadProcess()
     b.fail["reconnect"] = ColabDriverError("x")
     b.stop_fail[name] = 1
+    b.hold("stop")
     await start(m)
     oenv.spawn(m.acquire())  # its outcome is not specified
+    await asyncio.wait_for(b.reached["stop"].wait(), 1)
+    attempts = b.n("reconnect")
+    del b.fail["reconnect"]  # from here on, taking the session back would succeed
+    b.gates["stop"].set()
     await eventually(lambda: name not in b.server, 2, "second stop of the broken session")
     await ticks(30)
     assert b.calls.count(("stop", name)) == 2
+    assert b.n("reconnect") == attempts, "the session was taken over again"
     assert m.active_session is None or m.active_session.session_name != name
 
 

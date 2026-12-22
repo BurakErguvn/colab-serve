@@ -1,7 +1,8 @@
 """Scheduler fake and helpers for the orphaned-session tests.
 
 `OrphanBackend` extends `LedgerBackend`: a search hands out each orphaned
-session once, and hands it out again only after a stop of it has failed.
+session once, and hands it out again only after a stop of it has failed. Besides the
+per operation gates, `hold("<operation>:<session>")` blocks one session only.
 """
 
 from __future__ import annotations
@@ -31,6 +32,12 @@ class OrphanBackend(LedgerBackend):
         self.records[name] = self.orphans[name] = OrphanedSession(
             session_name=name, tier=tier, bootstrap=boot,
             started_at=None if tier is None else (started_at or time.time() - 100))
+
+    async def _step(self, op, name):
+        await super()._step(op, name)
+        gate = self.gates.get(f"{op}:{name}")
+        if gate is not None:
+            await gate.wait()
 
     async def bootstrap_server(self, session_name, tier):
         result = await super().bootstrap_server(session_name, tier)

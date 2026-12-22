@@ -46,6 +46,7 @@ Steps 3 to 6 happen only when no suitable GPU is running. Otherwise the request 
 | `models.py` | Adapts request bodies for `llama-server` and estimates the context they need |
 | `scheduler.py` | Scheduler |
 | `colab_driver.py` | Colab driver and SSH tunnel |
+| `session_records.py` | Records of the sessions created on this computer, and their locks |
 | `remote_bootstrap.py` | Script that runs on the VM |
 | `config.py` | Settings from the environment and `.env` |
 | `catalog.py` | Known models and Colab GPUs |
