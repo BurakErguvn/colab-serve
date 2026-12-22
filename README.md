@@ -25,6 +25,8 @@ flowchart LR
 
 Your coding harness never needs to know whether `L4`, `A100`, or `G4` is running underneath. It talks to a single standard OpenAI endpoint (`http://127.0.0.1:8000/v1`), chooses its **reasoning effort** and **context size**, and `colab-serve` transparently handles GPU allocation, scaling, tunneling, and idle teardown.
 
+More detailed diagrams: [docs/model](docs/model/README.md).
+
 ---
 
 ## Key Features
