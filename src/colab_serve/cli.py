@@ -402,7 +402,8 @@ def build_parser() -> argparse.ArgumentParser:
     stop_p.add_argument(
         "--force-colab",
         action="store_true",
-        help="Also run `colab stop --all` directly to clean up any orphaned sessions",
+        help="Also run `colab stop --all`, which stops every named Colab session of this computer, "
+        "including ones you opened by hand",
     )
 
     svc_p = sub.add_parser(

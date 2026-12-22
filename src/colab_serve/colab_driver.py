@@ -4,23 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
 import shutil
 import signal
+import socket
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 import httpx
+from pydantic import TypeAdapter
 
 from colab_serve.config import GPUTierConfig, Settings
 from colab_serve.remote_bootstrap import render_bootstrap_script
+from colab_serve.session_records import _SessionRecords
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +124,19 @@ class TunnelHandle:
                 raise
 
 
+@dataclass
+class OrphanedSession:
+    """A running session of ours that no colab-serve process managed until it was found.
+
+    `tier` and `bootstrap` are None unless the session is what the current settings would start.
+    """
+
+    session_name: str
+    tier: GPUTierConfig | None = None
+    bootstrap: BootstrapResult | None = None
+    started_at: float | None = None  # when the model server became ready
+
+
 @runtime_checkable
 class RuntimeBackend(Protocol):
     async def check_auth(self) -> AuthInfo: ...
@@ -137,7 +155,9 @@ class RuntimeBackend(Protocol):
         session_name: str,
         tunnel: TunnelHandle | None = None,
     ) -> None: ...
-    async def list_sessions(self) -> list[str]: ...
+    async def list_sessions(self) -> list[OrphanedSession]:
+        """Take over all orphaned sessions; from then on they belong to the caller."""
+        ...
 
 
 def _is_auth_prompt(text: str) -> bool:
@@ -196,11 +216,62 @@ def parse_usage_output(raw: str) -> UsageSnapshot:
     )
 
 
+# `colab sessions` prints "[name] endpoint | Hardware: L4 | Shape: ... | Variant: ..."
+_SESSION_LINE = re.compile(r"\[(.+?)\] (\S+) \| Hardware: ([^|]*)")
+_UNNAMED = "?"  # a notebook, another computer, or a `colab new` that was cut short
+_SESSION_NOT_FOUND = re.compile(r"^\[colab\] Session (?:'.*' )?not found\.\s*$", re.MULTILINE)
+
+
+def _parse_sessions_output(raw: str) -> list[tuple[str, str, str]]:
+    """Return (name, endpoint, hardware) for every session that `colab sessions` lists."""
+    matches = [_SESSION_LINE.match(line.strip()) for line in raw.splitlines()]
+    rows = [(m[1], m[2], m[3].strip()) for m in matches if m is not None]
+    if not rows and "No active sessions found" not in raw:
+        raise ColabDriverError(f"Unexpected output from `colab sessions`: {raw.strip()[-500:]!r}")
+    return rows
+
+
+async def _accepts_connections(port: int) -> bool:
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 1.0)
+    except TimeoutError:
+        return True  # a listener that is too busy to accept; a free port refuses at once
+    except OSError:
+        return False
+    # Without a listener, the system can by chance connect a socket to itself.
+    connected = writer.get_extra_info("sockname") != writer.get_extra_info("peername")
+    writer.close()
+    return connected
+
+
+async def _usable_local_port(preferred: int) -> int:
+    """Return the preferred port, or a free one if something already uses it.
+
+    The tunnel of a crashed colab-serve can outlive it. Its `/health` would answer for ours.
+    """
+    with socket.socket() as probe:
+        # As ssh does; otherwise connections that were just closed would make the port look used.
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", preferred))
+            in_use = False
+        except OSError as exc:
+            in_use = exc.errno == errno.EADDRINUSE  # ssh reports any other problem
+    # On macOS, bind() succeeds although another process listens on all addresses.
+    if not in_use and not await _accepts_connections(preferred):
+        return preferred
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
 class ColabCLIBackend:
     """Concrete RuntimeBackend powered by google-colab-cli and OpenSSH."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        self._records = _SessionRecords(Path(settings.state_dir))
+        self._reported_endpoints: set[str] = set()
 
     def _base_cmd(self) -> list[str]:
         cmd = [self._settings.colab_binary, "--auth", self._settings.colab_auth]
@@ -319,30 +390,55 @@ class ColabCLIBackend:
             return UsageSnapshot(raw_output=combined)
         return parse_usage_output(combined)
 
-    async def list_sessions(self) -> list[str]:
+    async def list_sessions(self) -> list[OrphanedSession]:
         code, stdout, stderr = await self._run_colab(["sessions"], timeout=20.0)
         if code != 0:
             raise ColabDriverError(f"colab sessions failed: {(stderr or stdout).strip()}")
         names: list[str] = []
-        for line in stdout.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith(("─", "╭", "╰", "│", "Session", "No active")):
-                continue
-            token = stripped.split()[0]
-            if token and not token.startswith("["):
-                names.append(token)
-        return names
+        for name, endpoint, hardware in _parse_sessions_output(stdout):
+            if name != _UNNAMED:
+                names.append(name)
+            elif hardware != "CPU" and endpoint not in self._reported_endpoints:
+                self._reported_endpoints.add(endpoint)
+                logger.info(
+                    "A Colab session (%s) is running that was not started by name from this "
+                    "computer. colab-serve leaves it alone. If you do not need it, run "
+                    "`colab stop -s %s`.",
+                    hardware,
+                    endpoint,
+                )
+        claimed = await self._records.claim(names)
+        # No awaits from here on: these sessions are ours now and must reach the caller.
+        return [self._read_record(name, content) for name, content in claimed.items()]
+
+    def _read_record(self, session_name: str, content: bytes) -> OrphanedSession:
+        try:
+            record = json.loads(content)
+            tier = self._settings.gpu_tiers[record["tier"]]
+            started_at = float(record["started_at"])
+            if record["digest"] != self._bootstrap_digest(tier) or not math.isfinite(started_at):
+                raise ValueError("started with other settings")
+            bootstrap = TypeAdapter(BootstrapResult).validate_python(record["bootstrap"])
+        except (ValueError, TypeError, LookupError, OverflowError, RecursionError) as exc:
+            logger.info("Colab session %s cannot be reused: %r", session_name, exc)
+            return OrphanedSession(session_name)
+        return OrphanedSession(session_name, tier, bootstrap, started_at)
 
     async def create_session(self, session_name: str, gpu: str, high_mem: bool) -> None:
         args = ["new", "-s", session_name, "--gpu", gpu]
         if high_mem:
             args.append("--high-mem")
         try:
+            await self._records.create(session_name)
             code, stdout, stderr = await self._run_colab(
                 args,
                 timeout=self._settings.allocation_timeout_seconds,
                 ignore_stop_signals=True,
             )
+        except (AuthRequiredError, FileNotFoundError):
+            # `colab new` never got as far as asking for a VM.
+            await self._records.discard(session_name)
+            raise
         except ColabDriverError as exc:
             if "timed out" in str(exc).lower():
                 # Best-effort cleanup in case the backend finished assigning right after our timeout
@@ -350,8 +446,13 @@ class ColabCLIBackend:
                 raise QuotaUnavailableError(
                     f"Timed out allocating GPU {gpu} (high_mem={high_mem}): {exc}"
                 ) from exc
+            await self._records.release(session_name)
+            raise
+        except BaseException:
+            await self._records.release(session_name)
             raise
         if code != 0:
+            await self._records.discard(session_name)
             detail = (stderr or stdout).strip()
             if _is_quota_or_unavailable(detail):
                 raise QuotaUnavailableError(
@@ -359,23 +460,8 @@ class ColabCLIBackend:
                 )
             raise ColabDriverError(f"colab new failed for GPU {gpu}: {detail}")
 
-    async def bootstrap_server(
-        self,
-        session_name: str,
-        tier: GPUTierConfig,
-    ) -> BootstrapResult:
-        script_text = render_bootstrap_script()
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            suffix=".py",
-            prefix="colab_serve_bootstrap_",
-            delete=False,
-            encoding="utf-8",
-        ) as tmp:
-            tmp.write(script_text)
-            tmp_path = Path(tmp.name)
-
-        quant = self._settings.effective_quant(tier)
+    def _bootstrap_env(self, tier: GPUTierConfig) -> list[str]:
+        """Settings of the VM script for a tier. The Hugging Face token is not among them."""
         engram_tensor = (
             self._settings.model_profile.engram_offload_tensor or ""
             if self._settings.enable_engram_offload
@@ -383,7 +469,7 @@ class ColabCLIBackend:
         )
         env_vars = [
             f"HF_REPO={self._settings.hf_repo}",
-            f"QUANT={quant}",
+            f"QUANT={self._settings.effective_quant(tier)}",
             f"MODEL_ALIAS={self._settings.upstream_model_alias}",
             f"REMOTE_PORT={self._settings.remote_port}",
             f"PARALLEL_SLOTS={tier.parallel_slots}",
@@ -395,6 +481,37 @@ class ColabCLIBackend:
         ]
         if self._settings.enable_reasoning_controls:
             env_vars.append(f"DEFAULT_REASONING_EFFORT={self._settings.default_reasoning_effort}")
+        return env_vars
+
+    def _bootstrap_digest(self, tier: GPUTierConfig) -> str:
+        """Identify the VM of this tier and what would run on it with the current settings."""
+        parts = [
+            tier.colab_gpu,
+            tier.high_mem,
+            render_bootstrap_script(),
+            *self._bootstrap_env(tier),
+        ]
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+    async def bootstrap_server(
+        self,
+        session_name: str,
+        tier: GPUTierConfig,
+    ) -> BootstrapResult:
+        script_text = render_bootstrap_script()
+        digest = self._bootstrap_digest(tier)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".py",
+            prefix="colab_serve_bootstrap_",
+            delete=False,
+            encoding="utf-8",
+        ) as tmp:
+            tmp.write(script_text)
+            tmp_path = Path(tmp.name)
+
+        quant = self._settings.effective_quant(tier)
+        env_vars = self._bootstrap_env(tier)
         if self._settings.hf_token:
             env_vars.append(f"HF_TOKEN={self._settings.hf_token}")
 
@@ -426,7 +543,7 @@ class ColabCLIBackend:
         for line in reversed(output.splitlines()):
             if line.startswith("BOOTSTRAP_OK:"):
                 payload = json.loads(line[len("BOOTSTRAP_OK:") :])
-                return BootstrapResult(
+                result = BootstrapResult(
                     gpu_name=str(payload.get("gpu_name", tier.colab_gpu)),
                     vram_mib=int(payload.get("vram_mib", 0)),
                     ram_mib=int(payload.get("ram_mib", 0)),
@@ -441,6 +558,14 @@ class ColabCLIBackend:
                     load_sec=float(payload.get("load_sec", 0.0)),
                     pid=payload.get("pid"),
                 )
+                record = {
+                    "tier": tier.name,
+                    "digest": digest,
+                    "started_at": time.time(),
+                    "bootstrap": asdict(result),
+                }
+                await self._records.complete(session_name, json.dumps(record).encode())
+                return result
 
         raise ColabDriverError(
             f"Remote bootstrap exited 0 but did not emit BOOTSTRAP_OK marker.\nOutput:\n{output[-2000:]}"
@@ -453,6 +578,11 @@ class ColabCLIBackend:
         remote_port: int,
         force: bool = False,
     ) -> TunnelHandle:
+        requested_port, local_port = local_port, await _usable_local_port(local_port)
+        if local_port != requested_port:
+            logger.warning(
+                "Local port %d is in use; the tunnel uses %d instead.", requested_port, local_port
+            )
         key_path = self._settings.expanded_ssh_identity
         proxy_parts = self._base_cmd() + ["ssh", "--proxy-mode", "-s", session_name]
         if key_path.exists():
@@ -536,15 +666,17 @@ class ColabCLIBackend:
         session_name: str,
         tunnel: TunnelHandle | None = None,
     ) -> None:
-        if tunnel is not None:
-            try:
-                await tunnel.close()
-            except Exception as exc:
-                logger.warning("Failed to close the SSH tunnel of %s: %s", session_name, exc)
+        gone = False
         try:
+            if tunnel is not None:
+                try:
+                    await tunnel.close()
+                except Exception as exc:
+                    logger.warning("Failed to close the SSH tunnel of %s: %s", session_name, exc)
             code, stdout, stderr = await self._run_colab(
                 ["stop", "-s", session_name], timeout=30.0, ignore_stop_signals=True
             )
+            gone = code == 0 or _SESSION_NOT_FOUND.search(f"{stdout}\n{stderr}") is not None
             if code != 0:
                 logger.warning(
                     "colab stop -s %s returned %d: %s",
@@ -554,3 +686,8 @@ class ColabCLIBackend:
                 )
         except ColabDriverError as exc:
             logger.warning("colab stop -s %s failed: %s", session_name, exc)
+        finally:
+            if gone:
+                await self._records.discard(session_name)
+            else:
+                await self._records.release(session_name)  # still running, as far as we know

@@ -56,6 +56,7 @@ classDiagram
         +bootstrap_server()
         +open_tunnel()
         +stop_session()
+        +list_sessions()
     }
     class ColabCLIBackend
     class AuthInfo {
@@ -74,6 +75,12 @@ classDiagram
         +is_alive
         +close()
     }
+    class OrphanedSession {
+        +session_name
+        +tier
+        +bootstrap
+        +started_at
+    }
     class ColabDriverError
     class AuthRequiredError
     class QuotaUnavailableError
@@ -82,12 +89,17 @@ classDiagram
     RuntimeBackend ..> UsageSnapshot : get_usage()
     RuntimeBackend ..> BootstrapResult : bootstrap_server()
     RuntimeBackend ..> TunnelHandle : open_tunnel()
+    RuntimeBackend ..> OrphanedSession : list_sessions()
+    OrphanedSession --> BootstrapResult : bootstrap
+    OrphanedSession --> GPUTierConfig : tier
     ColabCLIBackend ..> ColabDriverError : raises
     ColabDriverError <|-- AuthRequiredError
     ColabDriverError <|-- QuotaUnavailableError
 ```
 
 `RuntimeBackend` is everything the scheduler needs from Colab. `ColabCLIBackend` does it with real commands; tests use a fake that costs nothing. `QuotaUnavailableError` means that a GPU could not be allocated, so the scheduler tries the next one.
+
+`OrphanedSession` is a session that colab-serve started from this computer and that no running colab-serve process manages any more, for example after a crash. `tier` and `bootstrap` are empty if the session does not match the current settings or its start never finished; such a session is only stopped.
 
 ## `scheduler.py`
 
@@ -127,6 +139,7 @@ classDiagram
     ColabRuntimeManager --> RuntimeBackend : controls Colab through
     ColabRuntimeManager --> ActiveSession : active session
     ColabRuntimeManager ..> ActiveLease : acquire()
+    ColabRuntimeManager ..> OrphanedSession : adopts or stops
     ColabRuntimeManager --> _Waiter : waiting requests
     ColabRuntimeManager --> _OwnedSession : sessions to clean up
     ColabRuntimeManager --> SessionHistoryEntry : recent sessions
@@ -134,7 +147,7 @@ classDiagram
     _OwnedSession --> ActiveSession : once started
 ```
 
-`ColabRuntimeManager` is the scheduler. A request calls `acquire()` and gets an `ActiveLease`; the GPU is not stopped for being idle while a lease is open. `_OwnedSession` follows each Colab session from the call that creates it until its stop has finished, so that a cancelled start is still cleaned up. The states are explained in [runtime-states.md](runtime-states.md).
+`ColabRuntimeManager` is the scheduler. A request calls `acquire()` and gets an `ActiveLease`; the GPU is not stopped for being idle while a lease is open. `_OwnedSession` follows each Colab session from the call that creates or finds it until its stop has finished, so that a cancelled start is still cleaned up. The states are explained in [runtime-states.md](runtime-states.md).
 
 ## `server.py`
 

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `COLAB_SERVE_ORPHAN_CHECK_SECONDS` (default 300) and `COLAB_SERVE_STATE_DIR` (default `~/.local/state/colab-serve`), used to find Colab sessions left behind by a crash.
+
 ### Changed
 - **Python 3.15 is now the minimum version.** Development, CI and the local service use Python 3.15. The bootstrap script that runs on the Colab VM still uses the Python provided by Colab.
 - **Stopping the service lets running responses finish** for up to 30 seconds (`COLAB_SERVE_GRACEFUL_SHUTDOWN_SECONDS`). Requests still waiting for a GPU get a `503` right away. The whole shutdown takes at most about 40 seconds (`COLAB_SERVE_SHUTDOWN_TIMEOUT_SECONDS`).
@@ -16,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - macOS: the `launchd` service now sets `ExitTimeOut` to 45 seconds. Run `colab-serve service install` again to apply it.
 
 ### Fixed
+- **A Colab session that survives a crash is no longer forgotten** ([#5](https://github.com/BurakErguvn/colab-serve/issues/5)). After a restart, colab-serve reconnects to it, or stops it if it does not match the current settings. Sessions it did not create are never touched. A failed `colab stop` is retried every five minutes while no GPU is active.
+- The SSH tunnel uses another local port if the configured one is in use.
 - **A large fixed `max_tokens` no longer makes the server stop a working GPU to look for a bigger one** ([#4](https://github.com/BurakErguvn/colab-serve/issues/4)). A long prompt now stops the running GPU only if a higher tier has a larger context per request.
 - **Colab sessions are no longer left running when the server stops during startup, promotion or idle teardown** ([#12](https://github.com/BurakErguvn/colab-serve/issues/12)). If Colab has not answered an allocation request when the shutdown time runs out, the server logs an error that names the session; check `colab sessions` in that case.
 - Stopping the `systemd` service no longer cuts the SSH tunnel under a running response.
