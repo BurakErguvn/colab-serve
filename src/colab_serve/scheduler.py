@@ -69,7 +69,7 @@ class SessionHistoryEntry:
     est_cu_per_hour: float | None = None
 
 
-@dataclass
+@dataclass(eq=False)
 class _Waiter:
     estimated_ctx: int
     event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -147,6 +147,7 @@ class ColabRuntimeManager:
         self._search_task: asyncio.Task[None] | None = None
         self._search_failing = False
         self._generation: int = 0
+        self._prewarm_generation: int = -1  # equals _generation while a prewarm's start runs
         self._promotion_backoff_until: float = 0.0
 
         self._quota_blocked_until: dict[str, float] = {}
@@ -202,6 +203,9 @@ class ColabRuntimeManager:
         async def _create() -> None:
             if owned.abandoned:
                 raise self._shutdown_error()
+            if not self._waiters and self._generation != self._prewarm_generation:
+                self._drop_transition(RuntimeState.STOPPED)
+                raise ColabDriverError("Nobody needs this session any more.")
             await self._backend.create_session(name, tier.colab_gpu, tier.high_mem)
 
         def _created(task: asyncio.Task[None]) -> None:
@@ -465,6 +469,47 @@ class ColabRuntimeManager:
             if owned.name != active_name:
                 self._abandon(owned)
 
+    # --- Requests that leave -----------------------------------------------------------------
+
+    async def _wait_for_gpu(self, waiter: _Waiter) -> None:
+        """Wait until a queued call may try again; a call that is cancelled leaves the queue."""
+        try:
+            await waiter.event.wait()
+        except asyncio.CancelledError:
+            self._leave(waiter)
+            raise
+        if waiter.error is not None:
+            raise waiter.error
+
+    def _leave(self, waiter: _Waiter) -> None:
+        """Take a call out of the queue, and drop the start or promotion that it was the reason for.
+
+        Runs without awaiting and without the lock, so whoever holds the lock cannot delay it.
+        Changing the state is safe: nobody awaits anything while holding the lock in COALESCING,
+        or in PROMOTING before the old session is detached. In STARTING, _begin_create() checks
+        whether anybody is left.
+        """
+        if waiter not in self._waiters:
+            return  # already woken, or failed by a shutdown
+        self._waiters.remove(waiter)
+        if self._generation == self._prewarm_generation:
+            return
+        if self._state == RuntimeState.COALESCING and not self._waiters:
+            self._drop_transition(RuntimeState.STOPPED)
+        elif self._state == RuntimeState.PROMOTING and self._active is not None:
+            # The remaining calls decide again, as if they had just arrived.
+            self._drop_transition(RuntimeState.READY)
+            self._wake_all_waiters_locked(error=None)
+
+    def _drop_transition(self, state: RuntimeState) -> None:
+        """End the running start or promotion because the calls that needed it have left."""
+        logger.info("Waiting requests have left; giving up %s.", self._state.value)
+        self._generation += 1
+        self._state = state
+        if self._transition_task is not None:
+            self._transition_task.cancel()
+            self._transition_task = None
+
     def _highest_eligible_tier(self) -> str:
         return max(
             self._settings.gpu_tiers.values(),
@@ -633,9 +678,7 @@ class ColabRuntimeManager:
                     self._waiters.append(waiter)
 
             assert waiter is not None
-            await waiter.event.wait()
-            if waiter.error is not None:
-                raise waiter.error
+            await self._wait_for_gpu(waiter)
 
     async def _reconnect_tunnel_locked(self, session: ActiveSession, epoch: int) -> bool:
         """Reopen a dropped tunnel. Returns False if the session had to be stopped instead."""
@@ -997,12 +1040,13 @@ class ColabRuntimeManager:
                         self._run_prewarm(target_tier, self._generation),
                         name="colab-serve-prewarm",
                     )
+                if started:
+                    # Asked for ahead of any request, so it goes on even if every caller leaves.
+                    self._prewarm_generation = self._generation
                 waiter = _Waiter(estimated_ctx=max(1024, context))
                 self._waiters.append(waiter)
 
-            await waiter.event.wait()
-            if waiter.error is not None:
-                raise waiter.error
+            await self._wait_for_gpu(waiter)
             if started and waiter.ready_status is not None:
                 # Done even if only a smaller tier was available; do not start a second GPU.
                 self._raise_if_shut_down(epoch)

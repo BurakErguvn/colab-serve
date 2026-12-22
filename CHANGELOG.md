@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - macOS: the `launchd` service now sets `ExitTimeOut` to 45 seconds. Run `colab-serve service install` again to apply it.
 
 ### Fixed
+- **Requests whose client has disconnected no longer use a GPU** ([#2](https://github.com/BurakErguvn/colab-serve/issues/2)). They leave the queue at once, so they no longer cause a cold start or a promotion, and their connection to `llama-server` is closed. This now also covers requests without `stream`, which used to run to the end. A GPU that has already been requested still starts and stops after the idle timeout if nobody uses it.
 - A client that disconnects before its stream starts, or while another request reopens the SSH tunnel, no longer keeps the GPU from stopping when idle.
 - **A Colab session that survives a crash is no longer forgotten** ([#5](https://github.com/BurakErguvn/colab-serve/issues/5)). After a restart, colab-serve reconnects to it, or stops it if it does not match the current settings. Sessions it did not create are never touched. A failed `colab stop` is retried every five minutes while no GPU is active.
 - The SSH tunnel uses another local port if the configured one is in use.
