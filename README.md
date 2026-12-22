@@ -203,6 +203,12 @@ uv run colab-serve stop --force-colab
 | `/admin/prewarm` | `POST` | Optional pre-warm hint (`{"agents": 8, "context": 65536}`) |
 | `/admin/shutdown` | `POST` | Immediately tear down the active Colab VM |
 
+### Streaming While a GPU Starts
+
+Starting a GPU takes minutes. With `"stream": true`, the client gets an SSE comment (`: keepalive`) after every 10 seconds of silence, so the connection does not time out. SSE clients ignore it.
+
+The first comment starts the response with status 200. If no GPU can be allocated after that, the error arrives inside the stream as `data: {"error": {"message": "503 ...", "code": 503, ...}}`. The OpenAI libraries raise `APIError` for it while you read the stream and do not retry, so scripts should catch it there. Set `COLAB_SERVE_SSE_KEEPALIVE_SECONDS=0` to turn the comments off and always get a normal HTTP status.
+
 ---
 
 ## Configuration
