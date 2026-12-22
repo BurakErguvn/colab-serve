@@ -70,7 +70,6 @@ def _error_event(relay: asyncio.Task[Response | None]) -> bytes:
         status, message = exc.status_code, str(exc.detail)
     else:
         status, message = 500, "Internal Server Error"
-        logger.error("Unexpected error in a streaming request", exc_info=exc)
 
     error["message"] = f"{status} {message}"
     error.setdefault("type", "unavailable_error" if exc and status == 503 else "server_error")
@@ -263,7 +262,15 @@ def create_app(
             _relay_upstream(http_client, endpoint_path, upstream_payload, estimated_ctx, output),
             name="colab-serve-relay",
         )
-        relay.add_done_callback(lambda _: output.shutdown())
+
+        def _finished(_: asyncio.Task[Response | None]) -> None:
+            output.shutdown()
+            # Logged here because the client may be gone, and then nobody asks for the result.
+            exc = None if relay.cancelled() else relay.exception()
+            if exc is not None and not isinstance(exc, HTTPException):
+                logger.error("Unexpected error in a streaming request", exc_info=exc)
+
+        relay.add_done_callback(_finished)
 
         interval = cfg.sse_keepalive_seconds
         deadline = asyncio.get_running_loop().time() + interval if interval > 0 else None

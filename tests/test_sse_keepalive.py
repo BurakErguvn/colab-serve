@@ -7,6 +7,7 @@ the end and cannot report that the client is gone.
 from __future__ import annotations
 
 import asyncio
+import gc
 import gzip
 import json
 import logging
@@ -65,15 +66,19 @@ class Upstream:
         self.requests: list[str] = []
         self.writes: list[tuple[float, bytes]] = []
         self.closed_by_client = 0
-        self.handlers: set[asyncio.Task[Any] | None] = set()
+        self.handlers: set[Any] = set()
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.handlers.add(asyncio.current_task())
         try:
-            head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
-        except asyncio.IncompleteReadError:  # cancelled right after connecting
+            await self.answer(reader, writer)
+        except asyncio.IncompleteReadError:
+            pass  # the client left before its request was complete
+        finally:
             writer.close()
-            return
+
+    async def answer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
         length = next(
             int(line.split(":")[1])
             for line in head.split("\r\n")
@@ -96,13 +101,14 @@ class Upstream:
 
         playing = asyncio.create_task(play())
         gone = asyncio.create_task(reader.read(1))
-        await asyncio.wait({playing, gone}, return_when=asyncio.FIRST_COMPLETED)
-        if not playing.done():
-            self.closed_by_client += 1
-        for task in (playing, gone):
-            task.cancel()
-        await asyncio.gather(playing, gone, return_exceptions=True)
-        writer.close()
+        try:
+            await asyncio.wait({playing, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not playing.done():
+                self.closed_by_client += 1
+        finally:
+            for task in (playing, gone):
+                task.cancel()
+            await asyncio.gather(playing, gone, return_exceptions=True)
 
 
 class Backend(LedgerBackend):
@@ -235,6 +241,9 @@ async def running(
             yield Env(app, backend, upstream)
     finally:
         server.close()
+        for handler in upstream.handlers:
+            handler.cancel()
+        await asyncio.gather(*upstream.handlers, return_exceptions=True)
 
 
 def closed_port_url() -> str:
@@ -302,12 +311,16 @@ async def test_keepalives_between_events():
 
 
 async def test_upstream_headers_do_not_postpone_the_next_keepalive():
-    async with running([1.1, HEAD, SILENCE], sse_keepalive_seconds=0.6) as env:
+    answer = asyncio.Event()
+    async with running([answer, HEAD, SILENCE], sse_keepalive_seconds=1) as env:
         call = env.call()
+        await until(lambda: call.signals)
+        await asyncio.sleep(0.5)
+        answer.set()
         await until(lambda: call.signals >= 2)
         first, second = [t for t, _ in call.chunks][:2]
-        assert len(env.upstream.writes) == 1  # the headers came in between
-        assert second - first < 0.9
+        assert first < env.upstream.writes[0][0] < second
+        assert second - first < 1.25
         call.disconnect.set()
         await call.finish()
 
@@ -351,19 +364,21 @@ async def test_no_keepalive_inside_an_event(event, last):
         assert first_seen < second_written
 
 
-async def test_stream_is_never_compressed():
+@pytest.mark.parametrize("negotiates", [True, False])
+async def test_stream_is_never_compressed(negotiates):
     def steps(_: int, head: str) -> list[bytes]:
         accepted = [
             line for line in head.lower().split("\r\n") if line.startswith("accept-encoding:")
         ]
         body = E1 + E2 + DONE
-        if not accepted or "gzip" in accepted[0]:
+        if not negotiates or not accepted or "gzip" in accepted[0]:
             return [HEAD[:-2] + b"Content-Encoding: gzip\r\n\r\n" + gzip.compress(body)]
         return [HEAD + body]
 
     async with running(steps) as env:
         call = env.call()
         await call.finish()
+        assert "content-encoding" not in call.headers
         assert call.plain == E1 + E2 + DONE
 
 
@@ -377,6 +392,16 @@ CONTEXT_ERROR = {
         "n_ctx": 8,
     }
 }
+
+
+def assert_logged(caplog: pytest.LogCaptureFixture, status: int) -> None:
+    """The access log shows 200 for these requests, so the real status has to be logged."""
+    messages = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "colab_serve.server" and r.levelno >= logging.WARNING
+    ]
+    assert any(str(status) in message for message in messages), messages
 
 
 @pytest.mark.parametrize(
@@ -414,7 +439,6 @@ async def test_early_upstream_error_keeps_status_and_body():
 
 
 async def test_late_start_failure_becomes_an_error_event(caplog):
-    caplog.set_level(logging.WARNING, logger="colab_serve.server")
     async with running(warm=False) as env:
         env.backend.fail["bootstrap"] = ColabDriverError("no GPU\nline 2 ğ")
         call = env.call()
@@ -425,10 +449,7 @@ async def test_late_start_failure_becomes_an_error_event(caplog):
             "type": "unavailable_error",
             "code": 503,
         }
-    assert any(
-        "503" in r.getMessage() and r.levelno >= logging.WARNING and r.name == "colab_serve.server"
-        for r in caplog.records
-    )
+    assert_logged(caplog, 503)
 
 
 async def test_late_unexpected_error_hides_its_text(caplog):
@@ -443,12 +464,14 @@ async def test_late_unexpected_error_hides_its_text(caplog):
             "code": 500,
         }
         assert b"secret" not in call.body
-    logged = [r for r in caplog.records if r.name == "colab_serve.server"]
-    assert any("500" in r.getMessage() for r in logged)
-    assert any(r.exc_info and "secret" in str(r.exc_info[1]) for r in logged)
+    assert_logged(caplog, 500)
+    assert any(
+        r.name == "colab_serve.server" and r.exc_info and "secret" in str(r.exc_info[1])
+        for r in caplog.records
+    )
 
 
-async def test_late_connection_failure_becomes_an_error_event():
+async def test_late_connection_failure_becomes_an_error_event(caplog):
     async with running(warm=False, url=closed_port_url()) as env:
         call = env.call()
         env.start_gpu(after=0.35)
@@ -458,6 +481,7 @@ async def test_late_connection_failure_becomes_an_error_event():
         assert error["type"] == "server_error"
         assert error["message"].startswith("502 Upstream stream error: ")
         await env.assert_no_leak()
+    assert_logged(caplog, 502)
 
 
 @pytest.mark.parametrize(
@@ -472,15 +496,30 @@ async def test_late_connection_failure_becomes_an_error_event():
             },
         ),
         (500, b"oops", {"message": "500 Upstream error", "type": "server_error", "code": 500}),
-        (503, b'{"error": "x"}', {"message": "503 Upstream error", "type": "server_error", "code": 503}),
+        (
+            503,
+            b'{"error": "x"}',
+            {"message": "503 Upstream error", "type": "server_error", "code": 503},
+        ),
+        (
+            503,
+            b'{"error": {"message": "busy", "code": "overloaded"}}',
+            {"message": "503 busy", "type": "server_error", "code": 503},
+        ),
+        (
+            429,
+            b'{"error": {"message": "busy"}}',
+            {"message": "429 busy", "type": "server_error", "code": 429},
+        ),
     ],
 )
-async def test_late_upstream_error_becomes_an_error_event(status, body, expected):
+async def test_late_upstream_error_becomes_an_error_event(status, body, expected, caplog):
     async with running([0.35, plain_response(status, body)]) as env:
         call = env.call()
         await call.finish()
         assert call.late_error() == expected
         await env.assert_no_leak()
+    assert_logged(caplog, status)
 
 
 # --- Cleanup when the client leaves or the request task is cancelled -------------------------
@@ -586,6 +625,40 @@ async def test_leaving_before_the_body_is_read():
         await env.assert_no_leak()
         assert len(env.upstream.requests) == 1
         await until(lambda: env.upstream.closed_by_client == 1, 1)
+
+
+@pytest.mark.parametrize("error, expected", [(ColabDriverError, 0), (KeyError, 1)])
+@pytest.mark.parametrize(
+    "how, interval", [("disconnect", 0.1), ("cancel", 0.1), ("cancel", 5)]
+)
+async def test_leaving_right_after_a_failure(how, interval, error, expected, caplog):
+    """An unexpected error is still logged, and asyncio has nothing to add about any error."""
+    async with running(sse_keepalive_seconds=interval) as env:
+        for t in range(4):
+            caplog.clear()
+            failing = asyncio.Event()
+
+            async def acquire(*args: Any, **kwargs: Any) -> Any:
+                await failing.wait()
+                raise error("no GPU")
+
+            env.manager.acquire = acquire
+            call = env.call()
+            await (until(lambda: call.signals) if interval < 1 else ticks(20))
+            failing.set()
+            while asyncio.all_tasks() - env.tasks_before - env.manager._tasks - {call.task}:
+                await asyncio.sleep(0)
+            await ticks(t)
+            begin_leaving(call, how)
+            await asyncio.wait([call.task], timeout=1)
+            # Keep no exception in a variable: it would keep the failed task alive as well.
+            _ = call.task.cancelled() or call.task.exception() is None
+            del call
+            gc.collect()
+
+            assert not [r.getMessage() for r in caplog.records if r.name == "asyncio"], t
+            logged = [r for r in caplog.records if r.name == "colab_serve.server" and r.exc_info]
+            assert len(logged) == expected, t
 
 
 @pytest.mark.parametrize("ending", ["disconnect", "cancel", "completed"])
