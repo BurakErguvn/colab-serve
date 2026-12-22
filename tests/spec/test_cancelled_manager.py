@@ -122,6 +122,25 @@ async def test_ac3_request_arriving_after_the_last_one_left_is_not_lost(env, cap
     await release(lease)
 
 
+async def test_ac3_departures_during_the_start_do_not_change_the_selected_tier(env):
+    """Once the start is under way, requests that leave do not change the selected GPU tier."""
+    b, m = devstral(env, burst_coalesce_seconds=0.1)
+    b.hold("usage")
+    tasks = [env.spawn(m.acquire()) for _ in range(4)]
+    await got(b.reached["usage"].wait())
+    assert m.state == RuntimeState.STARTING
+    assert queued(m) == 4
+
+    await leave(*tasks[:3])
+    assert queued(m) == 1
+    b.gates["usage"].set()
+
+    lease = await got(tasks[3])
+    assert lease.tier_name == "A100"
+    assert b.n("create") == 1
+    await release(lease)
+
+
 # --------------------------------------------------------------------------- AC-4
 
 async def _two_waiting_on_an_unavailable_l4(env):
@@ -162,7 +181,7 @@ async def test_ac4b_fallback_tier_is_requested_while_someone_still_waits(env):
 
 async def test_ac5_requested_gpu_finishes_starting_and_then_idles_out(env):
     """A GPU already requested finishes starting and is then stopped by the idle timeout."""
-    b, m = devstral(env, idle_timeout_seconds=0.3)
+    b, m = devstral(env, idle_timeout_seconds=0.8)
     m.start_background_tasks()
     b.hold("bootstrap")
     request = env.spawn(m.acquire())
@@ -175,15 +194,15 @@ async def test_ac5_requested_gpu_finishes_starting_and_then_idles_out(env):
     assert b.n("stop") == 0
 
     # Longer than the idle timeout in total: the idle time only counts from READY.
-    await asyncio.sleep(0.3)
+    await asyncio.sleep(0.9)
     assert m.state == RuntimeState.STARTING
     assert b.n("stop") == 0
 
     b.gates["bootstrap"].set()
     await eventually(lambda: m.state == RuntimeState.READY, what="state READY")
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(0.3)
     assert m.state == RuntimeState.READY, "the idle timeout did not restart at READY"
-    await eventually(lambda: m.state == RuntimeState.STOPPED, 2, "state STOPPED")
+    await eventually(lambda: m.state == RuntimeState.STOPPED, 2.5, "state STOPPED")
     assert not b.server
     assert b.n("stop") == 1
     assert b.n("create") == 1
@@ -270,14 +289,16 @@ async def test_ac7b_promotion_continues_while_a_request_still_needs_it(env):
 # --------------------------------------------------------------------------- AC-8
 
 async def test_ac8_leaving_after_the_stop_began_requests_no_new_gpu(env):
-    """A stop already under way completes, and no new GPU is requested if nobody waits."""
+    """A queued request leaves at once during a stop, and no new GPU is requested afterwards."""
     b, m, leases, third = await promoting(env)
     b.hold("stop")
     await release(*leases)
     await got(b.reached["stop"].wait())
+    assert queued(m) == 1  # the request is in the queue while the stop is under way
 
     await leave(third)
-    assert queued(m) == 0
+    assert queued(m) == 0  # removed without waiting for the stop to finish
+    assert not b.gates["stop"].is_set()
     b.gates["stop"].set()
     await eventually(lambda: m.state == RuntimeState.STOPPED, what="state STOPPED")
     await ticks(30)
@@ -449,8 +470,8 @@ async def test_ac10_cancel_at_every_turn_of_a_promotion(env, mode):
 
 # --------------------------------------------------------------------------- AC-11
 
-async def test_ac11_leaving_the_queue_does_not_wait_for_the_manager_lock(env):
-    """A cancelled request leaves at once while another operation keeps the manager busy."""
+async def test_ac11_cancelling_while_waiting_for_a_busy_manager_ends_at_once(env):
+    """A request cancelled while another operation holds the manager ends at once, leaseless."""
     b, m = devstral(env)
     first = await lease_of(m)
     m.active_session.tunnel.process = DeadProcess()

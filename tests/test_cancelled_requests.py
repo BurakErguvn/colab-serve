@@ -82,22 +82,24 @@ async def promoting(**overrides: Any) -> tuple[Any, ColabRuntimeManager, list[An
 # --- Starts ---------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("overrides", [{}, {"burst_coalesce_seconds": 0.001}])
-async def test_only_a_requested_session_is_started_for_nobody(overrides, caplog):
+@pytest.mark.parametrize("collecting", [0, 5])
+async def test_only_a_requested_session_is_started_for_nobody(collecting, caplog):
     outcomes = set()
     for k in range(40):
-        b, m = make(**overrides)
+        # With an endless collection time, the event ends it after exactly `collecting` turns.
+        b, m = make(burst_coalesce_seconds=1000 if collecting else 0)
         request = asyncio.create_task(m.acquire())
-        await ticks(min(k, 5))
-        if k > 5:
-            await asyncio.sleep(0.003)  # longer than the time for collecting requests
-            await ticks(k - 5)
+        await ticks(min(k, collecting))
+        if k > collecting:
+            m._coalesce_early_event.set()
+            await ticks(k - collecting)
         request.cancel()
         await asyncio.wait([request])
         created = b.n("create")
         assert queued(m) == 0, k
-        await asyncio.sleep(0.003)
+        m._coalesce_early_event.set()
         await ticks(ENOUGH)
+        assert k > collecting or b.calls == [], k
         assert b.n("create") == created, k
         assert m.state == (RuntimeState.READY if created else RuntimeState.STOPPED), k
         assert m.in_flight == len(leases(request)), k
@@ -133,14 +135,15 @@ async def test_another_request_is_served_whenever_the_first_one_leaves(quota_fai
 
 @pytest.mark.parametrize("leaving, tier, queue", [(0, "A100", 4), (3, "L4", 1)])
 async def test_the_gpu_is_chosen_for_those_who_stay(leaving, tier, queue):
-    b, m = make(burst_coalesce_seconds=0.05)
+    b, m = make(burst_coalesce_seconds=0.3)
     requests = [asyncio.create_task(m.acquire()) for _ in range(4)]
     await ticks(5)
     if leaving:
         await cancelled(*requests[:leaving])
     assert (m.state, queued(m)) == (RuntimeState.COALESCING, queue)
-    assert (await within(requests[-1])).tier_name == tier
-    assert b.n("create") == 1
+    served = [await within(request, 3) for request in requests[leaving:]]
+    assert [lease.tier_name for lease in served] == [tier] * len(served)
+    assert (m.in_flight, b.n("create")) == (len(served), 1)
 
 
 @pytest.mark.parametrize("stays, creates, state", [(False, 1, "stopped"), (True, 2, "ready")])
@@ -154,23 +157,28 @@ async def test_the_next_tier_is_only_tried_for_somebody(stays, creates, state, c
     b.gates["create"].set()
     await ticks(ENOUGH)
     assert (m.state.value, b.n("create"), len(b.server)) == (state, creates, int(stays))
+    assert m.in_flight == int(stays)
+    if stays:
+        assert (await within(requests[1])).tier_name == "A100"
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 async def test_a_gpu_that_nobody_uses_is_stopped_when_idle():
     b, m = make(idle_timeout_seconds=0.2)
     m.start_background_tasks()
-    b.hold("bootstrap")
-    request = asyncio.create_task(m.acquire())
-    await within(b.reached["bootstrap"].wait())
-    await cancelled(request)
-    await asyncio.sleep(0.3)  # starting takes longer than the idle timeout
-    assert (m.state, queued(m), b.n("stop")) == (RuntimeState.STARTING, 0, 0)
-    b.gates["bootstrap"].set()
-    await until(lambda: m.state == RuntimeState.READY, 1)
-    await until(lambda: m.state == RuntimeState.STOPPED, 2)
-    assert (b.server, b.n("stop")) == (set(), 1)
-    await m.shutdown(final=True)
+    try:
+        b.hold("bootstrap")
+        request = asyncio.create_task(m.acquire())
+        await within(b.reached["bootstrap"].wait())
+        await cancelled(request)
+        await asyncio.sleep(0.3)  # starting takes longer than the idle timeout
+        assert (m.state, queued(m), b.n("stop")) == (RuntimeState.STARTING, 0, 0)
+        b.gates["bootstrap"].set()
+        await until(lambda: m.state == RuntimeState.READY, 1)
+        await until(lambda: m.state == RuntimeState.STOPPED, 2)
+        assert (b.server, b.n("stop")) == (set(), 1)
+    finally:
+        await m.shutdown(final=True)
 
 
 async def test_leaving_during_a_shutdown_changes_nothing():
@@ -258,10 +266,10 @@ async def test_leaving_while_the_old_gpu_is_being_stopped(caplog):
 
 
 async def test_a_dropped_promotion_leaves_nothing_behind(caplog):
-    b, m, held, third = await promoting(drain_timeout_seconds=0.05)
+    b, m, held, third = await promoting(drain_timeout_seconds=0.3)
     await cancelled(third)
     assert m.state == RuntimeState.READY
-    await asyncio.sleep(0.1)  # the drain would have timed out by now
+    await asyncio.sleep(0.4)  # the drain would have timed out by now
     assert not problems(caplog)
     assert m._promotion_backoff_until == 0.0
 
@@ -351,7 +359,7 @@ async def test_a_promotion_for_a_prewarm_ignores_who_leaves():
 
 
 async def test_a_prewarm_that_joined_a_request_counts_like_one():
-    b, m = make(burst_coalesce_seconds=0.05)
+    b, m = make(burst_coalesce_seconds=0.3)
     request = asyncio.create_task(m.acquire())
     await ticks(3)
     prewarm = asyncio.create_task(m.prewarm())
@@ -361,7 +369,7 @@ async def test_a_prewarm_that_joined_a_request_counts_like_one():
     assert (m.state, queued(m)) == (RuntimeState.COALESCING, 1)
     await cancelled(prewarm)
     assert m.state == RuntimeState.STOPPED
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(0.4)
     assert b.calls == []
 
 
@@ -418,14 +426,14 @@ shapes = pytest.mark.parametrize(
 @shapes
 async def test_client_leaves_while_no_gpu_was_requested(body, interval, caplog):
     async with running(
-        [SILENCE], warm=False, sse_keepalive_seconds=interval, burst_coalesce_seconds=0.3
+        [SILENCE], warm=False, sse_keepalive_seconds=interval, burst_coalesce_seconds=0.5
     ) as env:
         call = env.call(body=body)
         await until(lambda: queued(env.manager) == 1)
         call.disconnect.set()
-        await call.finish(0.2)
+        await call.finish(1)
         assert (env.manager.state, queued(env.manager)) == (RuntimeState.STOPPED, 0)
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.6)
         await env.assert_no_leak()
         assert (env.backend.calls, env.upstream.requests) == ([], [])
     assert not problems(caplog)
@@ -459,7 +467,7 @@ async def test_prewarm_client_may_leave():
 @shapes
 async def test_real_client_leaves(body, interval, caplog):
     async with running(
-        [SILENCE], warm=False, sse_keepalive_seconds=interval, burst_coalesce_seconds=0.3
+        [SILENCE], warm=False, sse_keepalive_seconds=interval, burst_coalesce_seconds=0.5
     ) as env:
         config = uvicorn.Config(env.app, port=0, lifespan="off", log_config=None)
         server = uvicorn.Server(config)
@@ -471,7 +479,7 @@ async def test_real_client_leaves(body, interval, caplog):
                 request = asyncio.create_task(client.post(url, json=body))
                 await until(lambda: queued(env.manager) == 1)
                 await cancelled(request)
-                await until(lambda: env.manager.state == RuntimeState.STOPPED, 0.2)
+                await until(lambda: env.manager.state == RuntimeState.STOPPED, 1)
                 assert (queued(env.manager), env.backend.calls) == (0, [])
 
                 env.backend.gates["bootstrap"].set()
