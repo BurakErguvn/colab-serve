@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
@@ -13,7 +15,6 @@ from pydantic import BaseModel, Field
 
 from colab_serve import __version__
 from colab_serve.colab_driver import (
-    AuthRequiredError,
     ColabCLIBackend,
     ColabDriverError,
     RuntimeBackend,
@@ -28,10 +29,121 @@ from colab_serve.scheduler import ActiveLease, ColabRuntimeManager
 
 logger = logging.getLogger(__name__)
 
+_KEEPALIVE = b": keepalive\n\n"
+_EVENT_ENDS = (b"\n\n", b"\r\n\r\n")
+
 
 class PrewarmRequest(BaseModel):
     agents: int = Field(default=1, ge=1, le=32)
     context: int = Field(default=65536, ge=1024, le=1048576)
+
+
+async def _next_item(output: asyncio.Queue[Any], deadline: float | None) -> Any:
+    """Wait for the next item of a relay task. Every wait of a streaming request happens here.
+
+    Raises TimeoutError at the deadline (event loop time), which loses no item and leaves the
+    task undisturbed, and asyncio.QueueShutDown once the task is done and all items are taken.
+    """
+    async with asyncio.timeout_at(deadline):
+        return await output.get()
+
+
+def _error_event(relay: asyncio.Task[Response | None]) -> bytes:
+    """Describe why a relay task got no answer, for a client that already has a status of 200.
+
+    Some clients decide by the numeric `code` whether to retry, others by the status code at
+    the start of `message`.
+    """
+    exc = relay.exception()
+    error: dict[str, Any] = {}
+    if exc is None:
+        response = relay.result()
+        assert response is not None
+        status, message = response.status_code, "Upstream error"
+        try:
+            upstream_error = json.loads(bytes(response.body))["error"]
+            if isinstance(upstream_error["message"], str):
+                error, message = dict(upstream_error), upstream_error["message"]
+        except (ValueError, KeyError, TypeError):
+            pass
+    elif isinstance(exc, HTTPException):
+        status, message = exc.status_code, str(exc.detail)
+    else:
+        status, message = 500, "Internal Server Error"
+        logger.error("Unexpected error in a streaming request", exc_info=exc)
+
+    error["message"] = f"{status} {message}"
+    error.setdefault("type", "unavailable_error" if exc and status == 503 else "server_error")
+    error["code"] = status
+    logger.warning("Request failed after its stream had started: %r", error["message"])
+    return b"data: " + json.dumps({"error": error}).encode("utf-8") + b"\n\n"
+
+
+class _RelayResponse(StreamingResponse):
+    """Streams what a relay task puts out, with keepalive comments while there is nothing.
+
+    `answer` is the upstream response, or None if the client must not wait for it any longer.
+    """
+
+    def __init__(
+        self,
+        relay: asyncio.Task[Response | None],
+        output: asyncio.Queue[Any],
+        keepalive_seconds: float,
+        answer: httpx.Response | None,
+    ) -> None:
+        self._relay = relay
+        self._output = output
+        self._keepalive_seconds = keepalive_seconds
+        self._answered = answer is not None
+        super().__init__(
+            self._body(),
+            status_code=answer.status_code if answer is not None else 200,
+            media_type=(
+                answer.headers.get("content-type", "text/event-stream")
+                if answer is not None
+                else "text/event-stream"
+            ),
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Not in _body(): it never runs if the client is gone before the first chunk.
+            self._relay.cancel()
+
+    def _deadline(self) -> float | None:
+        if self._keepalive_seconds <= 0:
+            return None
+        return asyncio.get_running_loop().time() + self._keepalive_seconds
+
+    async def _body(self) -> AsyncIterator[bytes]:
+        if not self._answered:
+            yield _KEEPALIVE
+        deadline = self._deadline()
+        tail = b""  # an event may end across two chunks
+        while True:
+            try:
+                item = await _next_item(self._output, deadline)
+            except TimeoutError:
+                if not tail or tail.endswith(_EVENT_ENDS):
+                    yield _KEEPALIVE
+            except asyncio.QueueShutDown:
+                break
+            else:
+                if isinstance(item, httpx.Response):
+                    self._answered = True
+                    continue  # nothing was sent, so the deadline stays
+                yield item
+                tail = (tail + item)[-4:]
+            deadline = self._deadline()
+
+        if self._answered:
+            self._relay.result()  # raises if the relay failed unexpectedly
+        else:
+            yield _error_event(self._relay)
 
 
 def create_app(
@@ -75,6 +187,100 @@ def create_app(
         if token != cfg.api_key:
             raise HTTPException(status_code=401, detail="Invalid Bearer API key")
 
+    async def _acquire(estimated_ctx: int) -> ActiveLease:
+        try:
+            return await manager.acquire(estimated_ctx=estimated_ctx)
+        except ColabDriverError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    releases: set[asyncio.Task[None]] = set()
+
+    def _begin_release(lease: ActiveLease) -> None:
+        """Release a lease in a task of its own.
+
+        Releasing waits for the manager lock. A cancelled request must not interrupt that wait,
+        because a lease that is never released keeps the GPU running.
+        """
+        task = asyncio.create_task(lease.release(), name="colab-serve-release")
+        releases.add(task)
+        task.add_done_callback(releases.discard)
+
+    async def _relay_upstream(
+        http_client: httpx.AsyncClient,
+        endpoint_path: str,
+        upstream_payload: dict[str, Any],
+        estimated_ctx: int,
+        output: asyncio.Queue[Any],
+    ) -> Response | None:
+        """Wait for a GPU, then put the upstream response and all its chunks into `output`.
+
+        An upstream error is returned instead. This runs as a task that owns the lease and the
+        connection: a client can wait for it with a timeout, and cancelling it frees both.
+        """
+        lease = await _acquire(estimated_ctx)
+        try:
+            try:
+                upstream_request = http_client.build_request(
+                    "POST",
+                    f"{lease.base_url}{endpoint_path}",
+                    json=upstream_payload,
+                    headers={"Accept-Encoding": "identity"},
+                )
+                upstream_resp = await http_client.send(upstream_request, stream=True)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502, detail=f"Upstream stream error: {exc}"
+                ) from exc
+
+            try:
+                if upstream_resp.status_code >= 400:
+                    return Response(
+                        content=await upstream_resp.aread(),
+                        status_code=upstream_resp.status_code,
+                        media_type=upstream_resp.headers.get("content-type", "application/json"),
+                    )
+                await output.put(upstream_resp)
+                try:
+                    async for chunk in upstream_resp.aiter_bytes():
+                        if chunk:
+                            await output.put(chunk)
+                except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
+                    logger.warning("Upstream stream closed prematurely: %s", exc)
+                return None
+            finally:
+                await upstream_resp.aclose()
+        finally:
+            _begin_release(lease)
+
+    async def _stream_upstream(
+        http_client: httpx.AsyncClient,
+        endpoint_path: str,
+        upstream_payload: dict[str, Any],
+        estimated_ctx: int,
+    ) -> Response:
+        output: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
+        relay = asyncio.create_task(
+            _relay_upstream(http_client, endpoint_path, upstream_payload, estimated_ctx, output),
+            name="colab-serve-relay",
+        )
+        relay.add_done_callback(lambda _: output.shutdown())
+
+        interval = cfg.sse_keepalive_seconds
+        deadline = asyncio.get_running_loop().time() + interval if interval > 0 else None
+        answer: httpx.Response | None = None
+        try:
+            answer = await _next_item(output, deadline)
+        except TimeoutError:
+            pass  # start the stream without an answer
+        except asyncio.QueueShutDown:
+            error_response = relay.result()  # raises if there was no answer at all
+            assert error_response is not None
+            return error_response
+        except BaseException:
+            relay.cancel()
+            raise
+        return _RelayResponse(relay, output, interval, answer)
+
     async def _forward_upstream(
         request: Request,
         endpoint_path: str,
@@ -82,69 +288,25 @@ def create_app(
         estimated_ctx: int,
     ) -> Response:
         http_client: httpx.AsyncClient = request.app.state.http_client
-        is_stream = bool(upstream_payload.get("stream", False))
+        if upstream_payload.get("stream", False):
+            return await _stream_upstream(
+                http_client, endpoint_path, upstream_payload, estimated_ctx
+            )
 
+        lease = await _acquire(estimated_ctx)
         try:
-            lease: ActiveLease = await manager.acquire(estimated_ctx=estimated_ctx)
-        except AuthRequiredError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except ColabDriverError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-        url = f"{lease.base_url}{endpoint_path}"
-
-        if not is_stream:
-            try:
-                resp = await http_client.post(url, json=upstream_payload)
-                return Response(
-                    content=resp.content,
-                    status_code=resp.status_code,
-                    media_type=resp.headers.get("content-type", "application/json"),
-                )
-            except httpx.HTTPError as exc:
-                raise HTTPException(status_code=502, detail=f"Upstream error: {exc}") from exc
-            finally:
-                await lease.release()
-
-        try:
-            upstream_cm = http_client.stream("POST", url, json=upstream_payload)
-            upstream_resp = await upstream_cm.__aenter__()
-        except Exception as exc:
+            resp = await http_client.post(
+                f"{lease.base_url}{endpoint_path}", json=upstream_payload
+            )
+            return Response(
+                content=resp.content,
+                status_code=resp.status_code,
+                media_type=resp.headers.get("content-type", "application/json"),
+            )
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Upstream error: {exc}") from exc
+        finally:
             await lease.release()
-            raise HTTPException(status_code=502, detail=f"Upstream stream error: {exc}") from exc
-
-        if upstream_resp.status_code >= 400:
-            try:
-                body = await upstream_resp.aread()
-                return Response(
-                    content=body,
-                    status_code=upstream_resp.status_code,
-                    media_type=upstream_resp.headers.get("content-type", "application/json"),
-                )
-            finally:
-                await upstream_cm.__aexit__(None, None, None)
-                await lease.release()
-
-        async def _sse_generator() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in upstream_resp.aiter_raw():
-                    if chunk:
-                        yield chunk
-            except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
-                logger.warning("Upstream stream closed prematurely: %s", exc)
-            finally:
-                await upstream_cm.__aexit__(None, None, None)
-                await lease.release()
-
-        return StreamingResponse(
-            _sse_generator(),
-            status_code=upstream_resp.status_code,
-            media_type=upstream_resp.headers.get("content-type", "text/event-stream"),
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
-        )
 
     @app.get("/health")
     async def health() -> dict[str, Any]:

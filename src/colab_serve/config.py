@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     quota_cooldown_seconds: float = 900.0
     allocation_timeout_seconds: float | None = 180.0
 
+    # A streaming client that has received nothing for this long gets an SSE comment, so that no
+    # timeout on the way closes the connection. The first one fixes the status at 200, and later
+    # errors arrive inside the stream. 0 turns this off.
+    sse_keepalive_seconds: float = Field(default=10.0, ge=0, allow_inf_nan=False)
+
     # Stopping the service. Both waits start at the stop signal and share one deadline, which has
     # to stay 5s below the service manager's stop timeout (45s, see service.py).
     graceful_shutdown_seconds: int = Field(default=30, ge=0)

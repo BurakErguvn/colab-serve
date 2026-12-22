@@ -8,9 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Streaming clients get a keepalive comment (`: keepalive`) after every 10 seconds of silence** ([#1](https://github.com/BurakErguvn/colab-serve/issues/1)), while a GPU starts, while the model reads a long prompt, and between tokens. SSE clients ignore it. Change the interval with `COLAB_SERVE_SSE_KEEPALIVE_SECONDS`; `0` turns it off.
 - `COLAB_SERVE_ORPHAN_CHECK_SECONDS` (default 300) and `COLAB_SERVE_STATE_DIR` (default `~/.local/state/colab-serve`), used to find Colab sessions left behind by a crash.
 
 ### Changed
+- **Errors that occur after the first keepalive comment arrive inside the stream**, as `data: {"error": {"message": "503 ...", "code": 503, ...}}`, because the response has already started with status 200. This is the usual case when Colab has no GPU. The OpenAI libraries raise `APIError` for it while the stream is read and do not retry by themselves. Errors in the first 10 seconds and requests without `stream` still get a normal HTTP status.
 - **Python 3.15 is now the minimum version.** Development, CI and the local service use Python 3.15. The bootstrap script that runs on the Colab VM still uses the Python provided by Colab.
 - **Stopping the service lets running responses finish** for up to 30 seconds (`COLAB_SERVE_GRACEFUL_SHUTDOWN_SECONDS`). Requests still waiting for a GPU get a `503` right away. The whole shutdown takes at most about 40 seconds (`COLAB_SERVE_SHUTDOWN_TIMEOUT_SECONDS`).
 - **`max_tokens` and `max_completion_tokens` no longer affect which GPU is chosen**; they are still passed to the model unchanged. A client that sends a short prompt and really wants a very long answer no longer gets a bigger GPU for that reason alone: when the context fills up, the answer ends with `finish_reason: "length"`.
@@ -19,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - macOS: the `launchd` service now sets `ExitTimeOut` to 45 seconds. Run `colab-serve service install` again to apply it.
 
 ### Fixed
+- A client that disconnects before its stream starts, or while another request reopens the SSH tunnel, no longer keeps the GPU from stopping when idle.
 - **A Colab session that survives a crash is no longer forgotten** ([#5](https://github.com/BurakErguvn/colab-serve/issues/5)). After a restart, colab-serve reconnects to it, or stops it if it does not match the current settings. Sessions it did not create are never touched. A failed `colab stop` is retried every five minutes while no GPU is active.
 - The SSH tunnel uses another local port if the configured one is in use.
 - **A large fixed `max_tokens` no longer makes the server stop a working GPU to look for a bigger one** ([#4](https://github.com/BurakErguvn/colab-serve/issues/4)). A long prompt now stops the running GPU only if a higher tier has a larger context per request.
