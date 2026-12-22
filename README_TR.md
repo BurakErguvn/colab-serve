@@ -159,6 +159,8 @@ uv run colab-serve service uninstall
 
 Servis durdurulunca süren yanıtlara bitmeleri için en çok 30 saniye verilir, GPU bekleyen istekler `503` alır ve Colab oturumu kapatılır. Bu en çok yaklaşık 40 saniye sürer. Colab bu sürede yanıt vermezse günlükte, `colab sessions` ile bakılacak oturumun adı yazar.
 
+colab-serve çökerse ya da elektrik kesilirse Colab oturumu açık kalabilir. Yeniden başlayan colab-serve ikinci bir GPU istemeden ona bağlanır; oturum güncel ayarlara uymuyorsa kapatır. Yalnızca kendi kaydettiği oturumlara dokunur; not defterlerine ve elle açtığınız oturumlara dokunmaz. `colab-serve service restart` olağan bir durdurmadır, GPU'yu da kapatır.
+
 ---
 
 ## Harness Entegrasyonu
@@ -188,7 +190,7 @@ uv run colab-serve status
 # Aktif Colab GPU oturumunu anında kapat
 uv run colab-serve stop
 
-# Tüm Colab oturumlarını zorla temizle
+# Acil temizlik: bu bilgisayardan adla açılmış bütün Colab oturumlarını (elle açtıklarınız dahil) kapat
 uv run colab-serve stop --force-colab
 ```
 

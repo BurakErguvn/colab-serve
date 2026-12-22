@@ -159,6 +159,8 @@ uv run colab-serve service uninstall
 
 When the service stops, running responses get up to 30 seconds to finish, requests still waiting for a GPU get a `503`, and the Colab session is stopped. This takes at most about 40 seconds. If Colab does not answer in that time, the log names the session to look for in `colab sessions`.
 
+If colab-serve crashes or the computer loses power, the Colab session may keep running. After the restart, colab-serve reconnects to it without requesting a second GPU, or stops it if it does not match the current settings. It only touches sessions that it recorded itself; notebooks and sessions you opened by hand are left alone. `colab-serve service restart` is a normal stop: the GPU is stopped too.
+
 ---
 
 ## Harness Configuration
@@ -188,7 +190,7 @@ uv run colab-serve status
 # Immediately stop the active Colab GPU runtime
 uv run colab-serve stop
 
-# Emergency cleanup of all active Colab sessions
+# Emergency cleanup: stop every named Colab session of this computer, including ones you opened by hand
 uv run colab-serve stop --force-colab
 ```
 

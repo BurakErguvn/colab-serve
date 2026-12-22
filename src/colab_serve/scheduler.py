@@ -14,6 +14,7 @@ from typing import Any, AsyncIterator, Coroutine
 from colab_serve.colab_driver import (
     BootstrapResult,
     ColabDriverError,
+    OrphanedSession,
     QuotaUnavailableError,
     RuntimeBackend,
     TunnelHandle,
@@ -78,9 +79,10 @@ class _Waiter:
 
 @dataclass(eq=False)
 class _OwnedSession:
-    """A Colab session from the call that creates it until its stop has finished."""
+    """A Colab session from the call that creates or finds it until its stop has finished."""
 
     name: str
+    orphan: OrphanedSession | None = None  # set if it was found rather than created
     create_task: asyncio.Task[None] | None = None
     stop_task: asyncio.Task[None] | None = None
     abandoned: bool = False  # stop it as soon as creation succeeds
@@ -141,6 +143,9 @@ class ColabRuntimeManager:
 
         self._transition_task: asyncio.Task[None] | None = None
         self._reaper_task: asyncio.Task[None] | None = None
+        self._orphan_task: asyncio.Task[None] | None = None
+        self._search_task: asyncio.Task[None] | None = None
+        self._search_failing = False
         self._generation: int = 0
         self._promotion_backoff_until: float = 0.0
 
@@ -151,6 +156,7 @@ class ColabRuntimeManager:
         # transition or shutdown() never interrupts them.
         self._owned: dict[str, _OwnedSession] = {}
         self._unrecorded: list[_OwnedSession] = []  # detached, not in the history yet
+        self._stop_requested: set[str] = set()  # sessions that must never be adopted again
         self._tasks: set[asyncio.Task[Any]] = set()
 
         self._shutdown_epoch: int = 0
@@ -176,6 +182,10 @@ class ColabRuntimeManager:
             self._reaper_task = self._spawn(
                 self._idle_reaper_loop(), name="colab-serve-idle-reaper"
             )
+        if self._orphan_task is None:
+            self._orphan_task = self._spawn(
+                self._orphan_check_loop(), name="colab-serve-orphan-check"
+            )
 
     def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> asyncio.Task[None]:
         task = asyncio.create_task(coro, name=name)
@@ -197,7 +207,7 @@ class ColabRuntimeManager:
         def _created(task: asyncio.Task[None]) -> None:
             owned.create_task = None
             if task.cancelled() or task.exception() is not None:
-                self._owned.pop(name, None)
+                self._disown(owned)
             elif owned.abandoned:
                 self._begin_stop(owned)
 
@@ -209,6 +219,7 @@ class ColabRuntimeManager:
         """Stop a created session in the background; later calls return the same task."""
         if owned.stop_task is not None:
             return owned.stop_task
+        self._stop_requested.add(owned.name)
 
         async def _stop() -> None:
             tunnel = owned.session.tunnel if owned.session is not None else None
@@ -224,11 +235,16 @@ class ColabRuntimeManager:
 
         def _stopped(_: asyncio.Task[None]) -> None:
             owned.stopped_at = time.time()
-            self._owned.pop(owned.name, None)
+            self._disown(owned)
 
         owned.stop_task = self._spawn(_stop(), name=f"colab-serve-stop-{owned.name}")
         owned.stop_task.add_done_callback(_stopped)
         return owned.stop_task
+
+    def _disown(self, owned: _OwnedSession) -> None:
+        # After a failed stop, a search may already have found the same session again.
+        if self._owned.get(owned.name) is owned:
+            del self._owned[owned.name]
 
     def _abandon(self, owned: _OwnedSession) -> None:
         """Stop a session now, or right after its running creation succeeds."""
@@ -259,6 +275,132 @@ class ColabRuntimeManager:
             if not pending:
                 return
             await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+
+    # --- Orphaned sessions -------------------------------------------------------------------
+
+    async def _orphan_check_loop(self) -> None:
+        while True:
+            # Never next to an active session: a search can make the CLI forget its name, and
+            # then the tunnel command would open a new VM under that name.
+            idle = self._active is None and self._state in {
+                RuntimeState.STOPPED,
+                RuntimeState.READY,  # without a session: its tunnel was lost
+            }
+            creating = any(owned.create_task is not None for owned in self._owned.values())
+            if idle and not creating and not self._closed and not self._shutdown_runs:
+                await asyncio.wait([self._begin_search()])
+            if self._settings.orphan_check_seconds <= 0:
+                return
+            await asyncio.sleep(self._settings.orphan_check_seconds)
+
+    def _begin_search(self) -> asyncio.Task[None]:
+        """Look for orphaned sessions; a search that is already running is shared."""
+        if self._search_task is None:
+            self._search_task = self._spawn(self._search_orphans(), name="colab-serve-search")
+        return self._search_task
+
+    async def _search_orphans(self) -> None:
+        """Take over all orphaned sessions, stop all but the best one, and get that adopted."""
+        try:
+            found = await self._backend.list_sessions()
+        except Exception as exc:
+            level = logging.DEBUG if self._search_failing else logging.WARNING
+            logger.log(level, "Could not look for orphaned Colab sessions: %s", exc)
+            self._search_failing = True
+            return
+        finally:
+            if self._search_task is asyncio.current_task():
+                self._search_task = None
+        self._search_failing = False
+
+        # No awaits from here on, so that a shutdown cannot miss a session that was found.
+        for orphan in found:
+            self._owned[orphan.session_name] = _OwnedSession(orphan.session_name, orphan=orphan)
+        usable = [
+            orphan
+            for orphan in found
+            if orphan.tier is not None
+            and orphan.bootstrap is not None
+            and orphan.session_name not in self._stop_requested
+        ]
+        best = max(usable, key=lambda orphan: orphan.started_at or 0.0, default=None)
+        requested = self._state in {RuntimeState.COALESCING, RuntimeState.STARTING}
+        if not requested and self._shutdown_epoch > 0:
+            best = None  # the user stopped the GPU; only a request may bring one back
+        for orphan in found:
+            if orphan is not best:
+                logger.info("Stopping orphaned Colab session %s...", orphan.session_name)
+                self._begin_stop(self._owned[orphan.session_name])
+
+        if best is not None and not requested:
+            self._generation += 1
+            self._state = RuntimeState.STARTING
+            self._transition_task = self._spawn(
+                self._run_adoption(self._generation), name="colab-serve-adopt"
+            )
+
+    def _adoptable(self) -> _OwnedSession | None:
+        """The session that the last search has kept, until it is adopted or stopped."""
+        for owned in self._owned.values():
+            if owned.orphan is not None and owned.session is None and owned.stop_task is None:
+                return owned
+        return None
+
+    async def _open_orphan(self) -> _OwnedSession | None:
+        """Open the tunnel to the session that the search has kept, or stop that session."""
+        owned = self._adoptable()
+        if owned is None:
+            return None
+        orphan = owned.orphan
+        assert orphan is not None and orphan.tier is not None and orphan.bootstrap is not None
+        logger.info("Reconnecting to orphaned Colab session %s...", owned.name)
+        try:
+            tunnel = await self._backend.open_tunnel(
+                owned.name,
+                self._settings.local_tunnel_port,
+                self._settings.remote_port,
+                force=True,
+            )
+        except Exception as exc:
+            logger.warning("Could not reconnect to %s, stopping it: %s", owned.name, exc)
+            self._begin_stop(owned)
+            return None
+        owned.session = ActiveSession(
+            session_name=owned.name,
+            tier=orphan.tier,
+            bootstrap=orphan.bootstrap,
+            tunnel=tunnel,
+            started_at=orphan.started_at if orphan.started_at is not None else time.time(),
+        )
+        logger.info("Session %s READY again: %s", owned.name, orphan.bootstrap.gpu_name)
+        return owned
+
+    async def _run_adoption(self, gen: int) -> None:
+        """Adopt the session that a background search has found."""
+        try:
+            owned = await self._open_orphan()
+            if owned is not None:
+                await self._activate(owned, gen)
+                return
+            async with self._lock:
+                if gen == self._generation:
+                    self._state = RuntimeState.STOPPED
+                    self._wake_all_waiters_locked(error=None)
+        except Exception as exc:
+            await self._fail_transition("Adopting an orphaned session", exc, gen)
+
+    async def _recover_orphan(self) -> _OwnedSession | None:
+        """Before creating a session: find one to adopt, or else wait until all others stopped."""
+        if self._adoptable() is None:
+            await asyncio.wait([self._begin_search()])
+        owned = await self._open_orphan()
+        if owned is None:
+            stops = [
+                o.stop_task for o in self._owned.values() if o.orphan is not None and o.stop_task
+            ]
+            if stops:
+                await asyncio.wait(stops)
+        return owned
 
     # --- Interrupting requests ---------------------------------------------------------------
 
@@ -314,6 +456,9 @@ class ColabRuntimeManager:
         if self._transition_task is not None:
             self._transition_task.cancel()
             self._transition_task = None
+        if self._search_task is not None:
+            self._search_task.cancel()
+            self._search_task = None
 
         active_name = self._active.session_name if self._active is not None else None
         for owned in list(self._owned.values()):
@@ -626,7 +771,12 @@ class ColabRuntimeManager:
             await self._fail_transition("Prewarm", exc, gen)
 
     async def _provision_and_activate(self, desired_tier: str, gen: int) -> None:
-        owned = await self._provision_with_fallback(desired_tier, gen)
+        owned = await self._recover_orphan()
+        if owned is None:
+            owned = await self._provision_with_fallback(desired_tier, gen)
+        await self._activate(owned, gen)
+
+    async def _activate(self, owned: _OwnedSession, gen: int) -> None:
         async with self._lock:
             if gen != self._generation:
                 self._abandon(owned)
@@ -636,6 +786,8 @@ class ColabRuntimeManager:
             self._last_activity = time.monotonic()
             waiters = list(self._waiters)
             self._wake_all_waiters_locked(error=None)
+            if owned.orphan is not None:
+                return  # chosen for no request, so each one checks whether it is large enough
             status = self.get_status()
             for waiter in waiters:
                 waiter.ready_status = status
@@ -644,6 +796,8 @@ class ColabRuntimeManager:
         logger.error("%s failed: %s", what, exc, exc_info=exc)
         async with self._lock:
             if gen == self._generation:
+                if (orphan := self._adoptable()) is not None:
+                    self._begin_stop(orphan)
                 self._active = None
                 self._state = RuntimeState.STOPPED
                 self._wake_all_waiters_locked(error=exc)
@@ -885,6 +1039,9 @@ class ColabRuntimeManager:
         if self._reaper_task is not None:
             self._reaper_task.cancel()
             self._reaper_task = None
+        if self._orphan_task is not None:
+            self._orphan_task.cancel()
+            self._orphan_task = None
         self._state = RuntimeState.STOPPING
         self._detach_active(reason)
 

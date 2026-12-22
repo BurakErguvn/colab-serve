@@ -57,6 +57,11 @@ class Settings(BaseSettings):
     shutdown_timeout_seconds: float = Field(default=40.0, gt=0, allow_inf_nan=False)
     shutdown_usage_timeout_seconds: float = Field(default=5.0, ge=0, allow_inf_nan=False)
 
+    # Sessions left behind by a crashed colab-serve. How often to look for them while no GPU is
+    # active (0: only when the service starts), and where the records of our sessions are kept.
+    orphan_check_seconds: float = Field(default=300.0, ge=0, allow_inf_nan=False)
+    state_dir: str = "~/.local/state/colab-serve"
+
     colab_binary: str = "colab"
     colab_auth: Literal["oauth2", "adc"] = "oauth2"
     colab_config_path: str | None = None

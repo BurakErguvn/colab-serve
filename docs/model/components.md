@@ -28,11 +28,11 @@ flowchart TB
     tunnel -->|"8. local port to VM port"| llama
 ```
 
-Steps 3 to 6 happen only when no suitable GPU is running. Otherwise the request goes from step 2 straight to step 7. The answer returns through the tunnel and the local API to the client, as a stream if the client asked for one.
+Steps 3 to 6 happen only when no suitable GPU is running. Otherwise the request goes from step 2 straight to step 7. After a crash, a session that is still running is adopted instead: only step 6 is needed. The answer returns through the tunnel and the local API to the client, as a stream if the client asked for one.
 
 - **Local API** accepts OpenAI-style requests, estimates how much context each one needs, and asks the scheduler for a GPU. It holds a lease on that GPU until the answer is complete.
 - **Scheduler** decides when to start, replace and stop a GPU, and which one. It never talks to Colab directly. Its states are in [runtime-states.md](runtime-states.md).
-- **Colab driver** turns those decisions into `colab` and `ssh` commands.
+- **Colab driver** turns those decisions into `colab` and `ssh` commands. It keeps a small record of every session it creates in `~/.local/state/colab-serve`, locked while the process runs. After a crash, the record shows which sessions belong to colab-serve and can be adopted or stopped. Other Colab sessions are never touched.
 - **SSH tunnel** makes `llama-server` on the VM reachable at a port on your computer. That port accepts connections only from your own computer.
 - **Bootstrap script** is stored as text inside `remote_bootstrap.py` and runs on the VM. It downloads `llama-server` from GitHub and the model from Hugging Face.
 
