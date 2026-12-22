@@ -3,7 +3,8 @@
 The routing number is the smallest per-slot context a request needs: the prompt
 estimate plus a fixed reply reserve and an estimation margin. The client's output
 limit has no influence on it, and a running GPU is only replaced for context if
-the replacement has a larger slot.
+the replacement has a larger slot. A length that no higher tier could hold
+neither starts a promotion nor pushes one towards a more expensive GPU.
 """
 
 from __future__ import annotations
@@ -28,12 +29,16 @@ K = 1024
 RANK = {"T4": 0, "L4": 1, "A100": 2, "G4": 3}
 
 
-def tiers(fallback=None, **slots):
-    """Explicit tier table with the given per-slot contexts, independent of the catalog."""
+def tiers(fallback=None, parallel=None, **slots):
+    """Explicit tier table with the given per-slot contexts, independent of the catalog.
+
+    `parallel` sets the number of slots per tier; tiers it does not name have 4.
+    """
     names, out = sorted(slots, key=RANK.get), {}
     for i, n in enumerate(names):
+        count = (parallel or {}).get(n, 4)
         out[n] = GPUTierConfig(
-            name=n, colab_gpu=n, quant="Q4_K_M", parallel_slots=4, total_ctx=4 * slots[n],
+            name=n, colab_gpu=n, quant="Q4_K_M", parallel_slots=count, total_ctx=count * slots[n],
             max_ctx_per_slot=slots[n], rank=RANK[n],
             fallback_tiers=(fallback or {}).get(n, names[:i][::-1] + names[i + 1:]))
     return out
@@ -42,8 +47,11 @@ def tiers(fallback=None, **slots):
 SMALL = dict(T4=64 * K, L4=128 * K)
 MID = dict(A100=128 * K, G4=256 * K)
 SINGLE = dict(G4=128 * K)
-SAME_SLOTS = dict(L4=128 * K, A100=128 * K, G4=128 * K)
-TWIN_SLOTS = dict(L4=128 * K, A100=128 * K)
+SAME = dict(L4=128 * K, A100=128 * K, G4=128 * K)  # the higher tiers have the same slot size
+GROW = dict(L4=128 * K, A100=128 * K, G4=256 * K)  # only G4 has a larger slot
+TWIN = dict(L4=128 * K, A100=128 * K)
+FEW = dict(L4=2, A100=6, G4=8)  # slot counts: 2 on L4
+MANY = dict(L4=4, A100=6, G4=8)  # slot counts: 4 on L4
 
 LIMIT_FIELDS = ("max_tokens", "max_completion_tokens")
 
@@ -70,6 +78,10 @@ async def acquire(m, e):
 
 async def release(lease):
     await asyncio.wait_for(lease.release(), 1)
+
+
+async def promoting(m):
+    await eventually(lambda: m.state == RuntimeState.PROMOTING, 1, "state PROMOTING")
 
 
 async def use(m, e):
@@ -218,7 +230,7 @@ async def test_ac6_oversized_request_uses_the_top_tier_without_restarting_it(env
 
 async def test_ac7_same_size_slots_above_keep_the_running_gpu(env):
     """No context promotion happens when the higher tiers have no larger slot."""
-    b, m = env.new(gpu_tiers=tiers(**SAME_SLOTS))
+    b, m = env.new(gpu_tiers=tiers(**SAME))
     assert await use(m, est(300)) == "L4"
     for prompt in (113869, 125000, 400000):
         e = est(prompt)
@@ -246,12 +258,11 @@ async def test_ac8_larger_tier_in_quota_cooldown_is_not_replaced_by_a_same_size_
 
 async def test_ac9_promotion_backoff_applies_to_an_oversized_request(env):
     """After an abandoned concurrency promotion a long request does not retry it."""
-    b, m = env.new(gpu_tiers=tiers(**TWIN_SLOTS), drain_timeout_seconds=0.3)
+    b, m = env.new(gpu_tiers=tiers(parallel=FEW, **TWIN), drain_timeout_seconds=0.3)
     small = est(300)
     held = [await acquire(m, small), await acquire(m, small)]
     task = env.spawn(m.acquire(estimated_ctx=est(125000)))
-    # the concurrency promotion must really start, otherwise nothing is backed off from
-    await eventually(lambda: m.state == RuntimeState.PROMOTING, 1, "state PROMOTING")
+    await promoting(m)  # both L4 slots are taken
     third = await asyncio.wait_for(task, 1.5)
     assert third.tier_name == "L4"
     assert b.n("stop") == 0
@@ -263,15 +274,17 @@ async def test_ac9_promotion_backoff_applies_to_an_oversized_request(env):
 
 async def test_ac10_concurrency_promotion_to_a_same_size_slot_still_happens(env):
     """Queue pressure still promotes to a higher tier whose slot is no larger."""
-    b, m = env.new(gpu_tiers=tiers(**TWIN_SLOTS), drain_timeout_seconds=2)
+    b, m = env.new(gpu_tiers=tiers(parallel=FEW, **TWIN), drain_timeout_seconds=2)
     small = est(300)
     held = [await acquire(m, small), await acquire(m, small)]
     third = env.spawn(m.acquire(estimated_ctx=est(125000)))
-    await eventually(lambda: m.state == RuntimeState.PROMOTING, 1, "state PROMOTING")
+    await promoting(m)
     for lease in held:
         await release(lease)
     lease = await asyncio.wait_for(third, 1)
     assert lease.tier_name == "A100"
+    assert b.n("create") == 2
+    assert b.n("stop") == 1
     await release(lease)
 
 
@@ -314,3 +327,104 @@ async def test_ac12_http_requests_with_large_max_tokens_stay_on_the_first_gpu(mo
             assert app.state.manager.active_session.tier.name == "T4"
             assert b.n("create") == 1
             assert b.n("stop") == 0
+
+
+# --------------------------------------------------------------------------- AC-13
+
+PROMPTS_AROUND_THE_LIMIT = [300, 113868, 113869, 125000]
+
+
+@pytest.mark.parametrize("prompt", PROMPTS_AROUND_THE_LIMIT)
+async def test_ac13_oversized_request_with_a_free_slot_does_not_promote(env, prompt):
+    """While a slot is free, a request of any length is served without a promotion."""
+    b, m = env.new(gpu_tiers=tiers(parallel=MANY, **SAME), promote_queue_threshold=4)
+    held = [await acquire(m, est(300)) for _ in range(3)]
+    fourth = await acquire(m, est(prompt))
+    assert [lease.tier_name for lease in [*held, fourth]] == ["L4"] * 4
+    assert b.n("create") == 1
+    assert b.n("stop") == 0
+    for lease in [*held, fourth]:
+        await release(lease)
+
+
+# --------------------------------------------------------------------------- AC-14
+
+@pytest.mark.parametrize("prompt", PROMPTS_AROUND_THE_LIMIT)
+async def test_ac14_oversized_length_does_not_change_the_concurrency_target(env, prompt):
+    """A concurrency promotion picks the same GPU however long the request is."""
+    b, m = env.new(gpu_tiers=tiers(parallel=FEW, **SAME), promote_queue_threshold=4)
+    held = [await acquire(m, est(300)) for _ in range(3)]
+    task = env.spawn(m.acquire(estimated_ctx=est(prompt)))
+    await promoting(m)
+    for lease in held:
+        await release(lease)
+    fourth = await asyncio.wait_for(task, 1)
+    assert fourth.tier_name == "A100"
+    assert b.n("create") == 2
+    assert b.n("stop") == 1
+    await release(fourth)
+
+
+# --------------------------------------------------------------------------- AC-15, AC-16
+
+async def queue_two_during_a_promotion(env, m, held, late):
+    """Start a promotion with a short request, queue `late` behind it, then free the GPU.
+
+    Returns the leases of the two queued requests.
+    """
+    third = env.spawn(m.acquire(estimated_ctx=est(300)))
+    await promoting(m)
+    fourth = env.spawn(m.acquire(estimated_ctx=late))
+    await eventually(lambda: m.get_status()["queued"] == 2, 1, "two queued requests")
+    for lease in held:
+        await release(lease)
+    return await asyncio.wait_for(asyncio.gather(third, fourth), 1)
+
+
+@pytest.mark.parametrize("slots, prompt, tier", [
+    (SAME, 125000, "A100"),
+    (GROW, 113868, "A100"),
+    (GROW, 125000, "G4"),
+    (GROW, 400000, "G4"),
+], ids=["same-125000", "grow-113868", "grow-125000", "grow-400000"])
+async def test_ac15_request_arriving_during_a_promotion_sets_the_target_only_if_it_helps(
+        env, slots, prompt, tier):
+    """A request queued mid-promotion raises the target only to a tier that can hold it."""
+    b, m = env.new(gpu_tiers=tiers(parallel=FEW, **slots))
+    held = [await acquire(m, est(300)) for _ in range(2)]
+    queued = await queue_two_during_a_promotion(env, m, held, est(prompt))
+    assert [lease.tier_name for lease in queued] == [tier, tier]
+    assert b.n("create") == 2
+    assert b.n("stop") == 1
+    for lease in queued:
+        await release(lease)
+
+
+async def test_ac16_tier_in_quota_cooldown_is_not_targeted_for_a_queued_long_request(env):
+    """A long request queued mid-promotion does not retarget to a tier that is out of quota."""
+    table = tiers(fallback={"G4": ["L4", "A100"]}, parallel=FEW, **GROW)
+    b, m = env.new(gpu_tiers=table)
+    b.quota_fail = {"G4"}
+    first = await acquire(m, est(180000))
+    assert first.tier_name == "L4"
+    held = [first, await acquire(m, est(300))]
+    queued = await queue_two_during_a_promotion(env, m, held, est(180000))
+    assert [lease.tier_name for lease in queued] == ["A100", "A100"]
+    assert b.n("create") == 3  # the refused G4, then L4, then A100
+    assert b.n("stop") == 1
+    for lease in queued:
+        await release(lease)
+
+
+# --------------------------------------------------------------------------- AC-17
+
+@pytest.mark.parametrize("prompt", [60000, 125000])
+async def test_ac17_context_promotion_picks_the_cheapest_tier_with_a_larger_slot(env, prompt):
+    """Among several tiers with a larger slot the cheapest is opened, even if none is enough."""
+    b, m = env.new(gpu_tiers=tiers(T4=64 * K, **SAME))
+    assert await use(m, est(300)) == "T4"
+    e = est(prompt)
+    for _ in range(2):
+        assert await use(m, e) == "L4"
+    assert b.n("create") == 2
+    assert b.n("stop") == 1
