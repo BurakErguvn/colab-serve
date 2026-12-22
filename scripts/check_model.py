@@ -27,8 +27,8 @@ NAME = r"[^\W\d]\w*"
 LABEL = r"(?:\s+:\s+\S.*)?"
 ARROWS = ("<|--", "--|>", "<|..", "..|>", "*--", "--*", "o--", "--o", "-->", "<--", "..>", "<..", "--", "..")
 
-# A fence may be indented or stand in a quote or list; group 1 is the fence, group 2 the info string.
-FENCE = re.compile(r"(?:[\s>*+-]|\d+[.)])*(`{3,}|~{3,})([^`]*)")
+# A fence may be indented or stand in a quote or list. Groups: what precedes it, the fence, the info string.
+FENCE = re.compile(r"((?:[\s>*+-]|\d+[.)])*)(`{3,}|~{3,})([^`]*)")
 MERMAID_INFO = re.compile(r"\s*mermaid\b", re.IGNORECASE)
 HEADING = re.compile(r" {0,3}##?(?:\s.*)?")
 MODULE_HEADING = re.compile(r"## `([^`]+\.py)`\s*")
@@ -208,6 +208,7 @@ def read_markdown(path: Path, model: Model) -> None:
     section: Section | None = None
     fence = ""  # the fence that opened the current code block; empty outside of code blocks
     fence_line = 0
+    is_quoted = False  # whether that fence stands in a quote
     block: Block | None = None  # set while the current code block is a mermaid block
 
     def report_unclosed() -> None:
@@ -218,7 +219,7 @@ def read_markdown(path: Path, model: Model) -> None:
         if block and not line.startswith("```"):
             block.lines.append((number, line))
             continue
-        if block and closes(line, fence):
+        if block and closes(line, fence, is_quoted=False):
             model.blocks.append(block)
             fence, block = "", None
             continue
@@ -226,15 +227,15 @@ def read_markdown(path: Path, model: Model) -> None:
             report_unclosed()
             fence, block = "", None
         elif fence:
-            if closes(line, fence):
+            if closes(line, fence, is_quoted):
                 fence = ""
             continue
 
         if match := FENCE.fullmatch(line):
-            fence, fence_line = match[1], number
+            fence, fence_line, is_quoted = match[2], number, ">" in match[1]
             if line.rstrip() == "```mermaid":
                 block = Block(path, number, section)
-            elif MERMAID_INFO.match(match[2]):
+            elif MERMAID_INFO.match(match[3]):
                 text = "this mermaid block would not be checked; start it with ```mermaid at the start of the line"
                 model.problems.append(Problem(path, number, None, text))
         elif HEADING.fullmatch(line):
@@ -247,8 +248,8 @@ def read_markdown(path: Path, model: Model) -> None:
         report_unclosed()
 
 
-def closes(line: str, fence: str) -> bool:
-    text = line.strip(" \t>")
+def closes(line: str, fence: str, is_quoted: bool) -> bool:
+    text = line.lstrip(" \t>" if is_quoted else " \t").rstrip()
     return len(text) >= len(fence) and set(text) == {fence[0]}
 
 

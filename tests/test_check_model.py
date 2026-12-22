@@ -150,6 +150,12 @@ def assert_problem(result: subprocess.CompletedProcess, *parts: str) -> None:
     assert any(all(part in line for part in parts) for line in result.stderr.splitlines()), result.stderr
 
 
+def assert_only_problem(result: subprocess.CompletedProcess, *parts: str) -> None:
+    """The single line on stderr contains all the parts, so no other check can hide a missing one."""
+    assert_problem(result, *parts)
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+
+
 @pytest.fixture
 def project(tmp_path):
     return Project(tmp_path.resolve())
@@ -166,7 +172,8 @@ def test_matching_project_reports_counts(project):
 def test_public_class_missing_from_the_diagrams(project):
     """AC-2"""
     project.append("code/config.py", "\n\nclass Extra:\n    pass\n")
-    assert_problem(project.check(), project.place("code/config.py", "class Extra:"), "Extra", "add", "## `config.py`")
+    line = project.place("code/config.py", "class Extra:")
+    assert_only_problem(project.check(), line, "Extra", "add", "## `config.py`")
 
 
 @pytest.mark.parametrize(
@@ -182,7 +189,7 @@ def test_public_class_missing_from_the_diagrams(project):
 def test_class_in_a_module_level_block_counts(project, code):
     """AC-3"""
     project.append("code/config.py", code)
-    assert_problem(project.check(), project.place("code/config.py", "class Extra:"), "Extra", "add")
+    assert_only_problem(project.check(), project.place("code/config.py", "class Extra:"), "Extra", "add")
 
 
 @pytest.mark.parametrize("outer", ["def build():", "class _Outer:"])
@@ -201,26 +208,26 @@ def test_underscore_class_may_be_drawn(project):
 def test_drawn_underscore_class_must_exist(project):
     """AC-4"""
     project.add_to_scheduler_diagram("    class _Ghost\n")
-    assert_problem(project.check(), project.place("diagrams/types.md", "class _Ghost"), "_Ghost", "remove")
+    assert_only_problem(project.check(), project.place("diagrams/types.md", "class _Ghost"), "_Ghost", "remove")
 
 
 def test_type_alias_is_not_a_class(project):
     """AC-5"""
     project.add_to_config_diagram("    class Effort\n")
     line = project.place("diagrams/types.md", "class Effort")
-    assert_problem(project.check(), line, "Effort", "no such class", "remove")
+    assert_only_problem(project.check(), line, "Effort", "no such class", "remove")
 
 
 def test_drawn_class_must_exist(project):
     """AC-6"""
     project.add_to_scheduler_diagram("    class Ghost\n")
-    assert_problem(project.check(), project.place("diagrams/types.md", "class Ghost"), "Ghost", "remove")
+    assert_only_problem(project.check(), project.place("diagrams/types.md", "class Ghost"), "Ghost", "remove")
 
 
 def test_class_named_only_in_a_relation(project):
     """AC-6"""
     project.add_to_scheduler_diagram("    Manager --> Ghost\n")
-    assert_problem(project.check(), project.place("diagrams/types.md", "Manager --> Ghost"), "Ghost", "remove")
+    assert_only_problem(project.check(), project.place("diagrams/types.md", "Manager --> Ghost"), "Ghost", "remove")
 
 
 def test_relation_does_not_declare_a_class(project):
@@ -234,16 +241,22 @@ def test_relation_does_not_declare_a_class(project):
 def test_class_declared_twice(project):
     """AC-7"""
     project.add_to_scheduler_diagram("    class Manager\n")
-    assert_problem(project.check(), project.place("diagrams/types.md", "class Manager"), "Manager", "remove")
+    assert_only_problem(project.check(), project.place("diagrams/types.md", "class Manager"), "Manager", "remove")
 
 
 def test_class_in_the_wrong_section_is_one_problem(project):
     """AC-8"""
     project.replace("diagrams/types.md", CONFIG_SECTION, "")
     project.add_to_scheduler_diagram("    class Settings\n    Settings --> Manager\n")
-    result = project.check()
-    assert_problem(result, project.place("diagrams/types.md", "class Settings"), "Settings", "move", "`config.py`")
-    assert len(result.stderr.splitlines()) == 1
+    line = project.place("diagrams/types.md", "class Settings")
+    assert_only_problem(project.check(), line, "Settings", "move", "`config.py`")
+
+
+def test_class_also_drawn_in_the_wrong_section(project):
+    """AC-8"""
+    project.add_to_scheduler_diagram("    class Settings\n")
+    line = project.place("diagrams/types.md", "class Settings")
+    assert_only_problem(project.check(), line, "Settings", "move", "`config.py`")
 
 
 def test_module_without_public_classes_needs_no_section(project):
@@ -255,7 +268,7 @@ def test_module_without_public_classes_needs_no_section(project):
 def test_module_in_a_subfolder(project):
     """AC-9"""
     project.write("code/sub/store.py", "class Store:\n    pass\n")
-    assert_problem(project.check(), f"{project.path('code/sub/store.py')}:1:", "Store", "add", "## `sub/store.py`")
+    assert_only_problem(project.check(), f"{project.path('code/sub/store.py')}:1:", "Store", "add", "## `sub/store.py`")
 
     project.append("diagrams/types.md", "\n## `sub/store.py`\n\n```mermaid\nclassDiagram\n    class Store\n```\n")
     assert_match(project.check())
@@ -264,13 +277,14 @@ def test_module_in_a_subfolder(project):
 def test_same_class_name_in_two_modules(project):
     """AC-9"""
     project.write("code/sub/store.py", "class Settings:\n    pass\n")
-    assert_problem(project.check(), f"{project.path('code/sub/store.py')}:1:", "Settings", "add", "## `sub/store.py`")
+    line = f"{project.path('code/sub/store.py')}:1:"
+    assert_only_problem(project.check(), line, "Settings", "add", "## `sub/store.py`")
 
 
 def test_section_of_a_missing_module(project):
     """AC-10"""
     project.append("diagrams/types.md", "\n## `gone.py`\n")
-    assert_problem(project.check(), project.place("diagrams/types.md", "## `gone.py`"), "gone.py", "remove")
+    assert_only_problem(project.check(), project.place("diagrams/types.md", "## `gone.py`"), "gone.py", "remove")
 
 
 def test_members_may_be_left_out(project):
@@ -283,7 +297,15 @@ def test_members_may_be_left_out(project):
 def test_drawn_member_must_be_in_the_class_body(project, member, name):
     """AC-11"""
     project.replace("diagrams/types.md", "        +slots\n", f"        +slots\n        {member}\n")
-    assert_problem(project.check(), project.place("diagrams/types.md", member), "Manager", name, "remove")
+    assert_only_problem(project.check(), project.place("diagrams/types.md", member), "Manager", name, "remove")
+
+
+@pytest.mark.parametrize("assignment", ["shared[0] = 1", "shared.size = 1"])
+def test_changing_an_outer_object_does_not_define_a_member(project, assignment):
+    """AC-11: only names assigned in the class body are members."""
+    project.replace("code/scheduler.py", "    slots: int = 1\n", f"    slots: int = 1\n    {assignment}\n")
+    project.replace("diagrams/types.md", "        +slots\n", "        +slots\n        +shared\n")
+    assert_only_problem(project.check(), project.place("diagrams/types.md", "+shared"), "Manager", "shared", "remove")
 
 
 def test_planned_class(project):
@@ -298,13 +320,20 @@ def test_planned_module(project):
     assert_match(project.check())
 
 
+def test_planned_class_excuses_only_its_own_section(project):
+    """AC-10 and AC-12: a planned class elsewhere does not make a missing module a planned one."""
+    project.add_to_config_diagram(PLANNED_STORE)
+    project.append("diagrams/types.md", "\n## `gone.py`\n")
+    assert_only_problem(project.check(), project.place("diagrams/types.md", "## `gone.py`"), "gone.py", "remove")
+
+
 @pytest.mark.parametrize("module", ["config.py", "scheduler.py"])
 def test_planned_class_that_exists(project, module):
     """AC-13"""
     project.add_to_config_diagram(PLANNED_STORE)
     project.append(f"code/{module}", STORE_CLASS)
     line = project.place("diagrams/types.md", "class Store {")
-    assert_problem(project.check(), line, "Store", "remove", "<<planned>>")
+    assert_only_problem(project.check(), line, "Store", "remove", "<<planned>>")
 
 
 def test_planned_state(project):
@@ -318,7 +347,7 @@ def test_planned_state_that_exists(project):
     project.add_to_state_diagram(PLANNED_STATE)
     project.replace("code/scheduler.py", '    READY = "ready"\n', '    READY = "ready"\n    DRAINING = "draining"\n')
     line = project.place("diagrams/states.md", 'state "DRAINING «planned»" as DRAINING')
-    assert_problem(project.check(), line, "DRAINING", "remove", "«planned»")
+    assert_only_problem(project.check(), line, "DRAINING", "remove", "«planned»")
 
 
 @pytest.mark.parametrize("label", ["DRAINNG «planned»", "DRAINING <<planned>>"])
@@ -326,20 +355,27 @@ def test_wrong_declaration_of_a_planned_state(project, label):
     """AC-14: the message shows the right form."""
     project.add_to_state_diagram(PLANNED_STATE.replace("DRAINING «planned»", label))
     line = project.place("diagrams/states.md", f'state "{label}" as DRAINING')
-    assert_problem(project.check(), line, 'state "DRAINING «planned»" as DRAINING')
+    assert_only_problem(project.check(), line, 'state "DRAINING «planned»" as DRAINING')
 
 
 def test_marker_in_an_unchecked_diagram(project):
     """AC-15"""
     project.write("diagrams/parts.md", "```mermaid\nflowchart TB\n    a[Store <<planned>>]\n```\n")
-    assert_problem(project.check(), project.place("diagrams/parts.md", "a[Store <<planned>>]"), "planned", "use")
+    assert_only_problem(project.check(), project.place("diagrams/parts.md", "a[Store <<planned>>]"), "planned", "use")
 
 
 def test_marker_in_a_relation_label(project):
     """AC-15"""
     project.replace("diagrams/types.md", "Settings --> Manager", "Settings --> Manager : «planned»")
     line = project.place("diagrams/types.md", "Settings --> Manager : «planned»")
-    assert_problem(project.check(), line, "planned", "use")
+    assert_only_problem(project.check(), line, "planned", "use")
+
+
+@pytest.mark.parametrize("line", ["READY --> STOPPED : «planned»", 'state "DRAINING «planned»" as DRAINING now'])
+def test_marker_elsewhere_in_a_state_diagram(project, line):
+    """AC-15"""
+    project.add_to_state_diagram(f"    {line}\n")
+    assert_only_problem(project.check(), project.place("diagrams/states.md", line), "planned", "use")
 
 
 def test_marker_in_a_comment(project):
@@ -351,13 +387,13 @@ def test_marker_in_a_comment(project):
 def test_state_missing_from_the_diagram(project):
     """AC-16"""
     project.replace("code/scheduler.py", '    READY = "ready"\n', '    READY = "ready"\n    STOPPING = "stopping"\n')
-    assert_problem(project.check(), str(project.path("code/scheduler.py")), "STOPPING", "add")
+    assert_only_problem(project.check(), str(project.path("code/scheduler.py")), "STOPPING", "add")
 
 
 def test_drawn_state_must_exist(project):
     """AC-16"""
     project.add_to_state_diagram("    READY --> PAUSED\n")
-    assert_problem(project.check(), project.place("diagrams/states.md", "READY --> PAUSED"), "PAUSED", "remove")
+    assert_only_problem(project.check(), project.place("diagrams/states.md", "READY --> PAUSED"), "PAUSED", "remove")
 
 
 def test_private_name_is_not_a_state(project):
@@ -388,13 +424,14 @@ def test_state_diagrams_are_combined(project, order):
 def test_no_state_diagram(project):
     """AC-18"""
     project.write("diagrams/states.md", "# States\n")
-    assert_problem(project.check(), str(project.model), "no state diagram", "add")
+    assert_only_problem(project.check(), str(project.model), "no state diagram", "add")
 
 
 def test_state_named_only_in_a_note(project):
     """AC-18"""
     project.add_to_state_diagram("    note right of GHOST : x\n")
-    assert_problem(project.check(), project.place("diagrams/states.md", "note right of GHOST : x"), "GHOST", "remove")
+    line = project.place("diagrams/states.md", "note right of GHOST : x")
+    assert_only_problem(project.check(), line, "GHOST", "remove")
 
 
 def test_runtime_state_not_found(project):
@@ -402,7 +439,7 @@ def test_runtime_state_not_found(project):
     start, end = SCHEDULER.index("class RuntimeState"), SCHEDULER.index("class Manager")
     project.write("code/scheduler.py", SCHEDULER[:start] + SCHEDULER[end:])
     project.replace("diagrams/types.md", "    class RuntimeState\n", "")
-    assert_problem(project.check(), f"{project.path('code/scheduler.py')}: ", "RuntimeState", "not found")
+    assert_only_problem(project.check(), f"{project.path('code/scheduler.py')}: ", "RuntimeState", "not found")
 
 
 @pytest.mark.parametrize(
@@ -422,38 +459,71 @@ def test_runtime_state_not_found(project):
 def test_block_that_cannot_be_checked(project, text, line):
     """AC-20"""
     project.write("diagrams/parts.md", text)
-    assert_problem(project.check(), f"{project.path('diagrams/parts.md')}:{line}:")
+    assert_only_problem(project.check(), f"{project.path('diagrams/parts.md')}:{line}:")
 
 
-@pytest.mark.parametrize("line", ["clas Foo", "class Foo {", "namespace x {", "Manager : +slots", 'class Foo["x"]'])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "clas Foo",
+        "namespace x {",
+        "Manager : +slots",
+        'class _Waiter["x"]',
+        "Manager --> RuntimeState state",
+        "direction LR now",
+    ],
+)
 def test_unsupported_line_in_a_class_diagram(project, line):
     """AC-21"""
-    project.add_to_config_diagram(f"    {line}\n")
-    assert_problem(project.check(), project.place("diagrams/types.md", line))
+    project.add_to_scheduler_diagram(f"    {line}\n")
+    assert_only_problem(project.check(), project.place("diagrams/types.md", line), "unsupported", "remove")
 
 
-def test_unsupported_member(project):
+def test_unclosed_class_body(project):
+    """AC-21: the class itself is correct, so only its body can be the problem."""
+    project.add_to_scheduler_diagram("    class _Waiter {\n")
+    line = project.place("diagrams/types.md", "class _Waiter {")
+    assert_only_problem(project.check(), line, "_Waiter", "never closed", "add")
+
+
+@pytest.mark.parametrize("line", ["+acquire(ctx) Lease", "<<enumeration>>"])
+def test_unsupported_member(project, line):
+    """AC-21: a stereotype may only be the first line of the body."""
+    project.replace("diagrams/types.md", "+acquire()", line)
+    assert_only_problem(project.check(), project.place("diagrams/types.md", line), "unsupported", "remove")
+
+
+def test_unsupported_stereotype(project):
     """AC-21"""
-    project.replace("diagrams/types.md", "+acquire()", "+acquire(ctx) Lease")
-    assert_problem(project.check(), project.place("diagrams/types.md", "+acquire(ctx) Lease"))
+    project.replace("diagrams/types.md", "        +slots\n", "        <<service>> x\n        +slots\n")
+    line = project.place("diagrams/types.md", "<<service>> x")
+    assert_only_problem(project.check(), line, "unsupported", "remove")
 
 
-def test_unsupported_line_in_a_state_diagram(project):
+@pytest.mark.parametrize("line", ["STOPPED -> READY", "STOPPED --> READY now", "direction LR now"])
+def test_unsupported_line_in_a_state_diagram(project, line):
     """AC-21"""
-    project.add_to_state_diagram("    STOPPED -> READY\n")
-    assert_problem(project.check(), project.place("diagrams/states.md", "STOPPED -> READY"))
+    project.add_to_state_diagram(f"    {line}\n")
+    assert_only_problem(project.check(), project.place("diagrams/states.md", line), "unsupported", "remove")
+
+
+def test_text_after_the_diagram_type(project):
+    """AC-21"""
+    project.replace("diagrams/states.md", "stateDiagram-v2", "stateDiagram-v2 LR")
+    line = project.place("diagrams/states.md", "stateDiagram-v2 LR")
+    assert_only_problem(project.check(), line, "unsupported", "remove")
 
 
 def test_class_diagram_without_classes(project):
     """AC-21"""
     project.append("diagrams/types.md", "\n```mermaid\nclassDiagram\n```\n")
-    assert_problem(project.check(), project.place("diagrams/types.md", "classDiagram", occurrence=3))
+    assert_only_problem(project.check(), project.place("diagrams/types.md", "classDiagram", occurrence=3))
 
 
 def test_state_diagram_without_transitions(project):
     """AC-21"""
     project.append("diagrams/states.md", "\n```mermaid\nstateDiagram-v2\n```\n")
-    assert_problem(project.check(), project.place("diagrams/states.md", "stateDiagram-v2", occurrence=2))
+    assert_only_problem(project.check(), project.place("diagrams/states.md", "stateDiagram-v2", occurrence=2))
 
 
 def test_supported_syntax(project):
@@ -478,15 +548,40 @@ def test_class_diagram_after_the_module_section(project):
     assert_problem(project.check(), line, "move", "heading")
 
 
+def test_module_heading_with_other_text(project):
+    """AC-23: such a heading names no module."""
+    project.replace("diagrams/types.md", "## `config.py`", "## `config.py` types")
+    line = project.place("diagrams/types.md", "classDiagram", occurrence=2)
+    assert_problem(project.check(), line, "move", "heading")
+
+
 def test_subheading_stays_in_the_module_section(project):
     """AC-23"""
     project.replace("diagrams/types.md", CONFIG_DIAGRAM, "### Detail\n\n" + CONFIG_DIAGRAM)
     assert_match(project.check())
 
 
-def test_other_code_blocks_are_skipped(project):
-    """AC-24"""
-    project.append("diagrams/types.md", "\n```text\nclass Ghost\n## `gone.py`\n```\n")
+def test_quoted_fence_does_not_close_a_mermaid_block(project):
+    """AC-20"""
+    project.replace("diagrams/types.md", CONFIG_DIAGRAM, CONFIG_DIAGRAM.replace("\n```\n", "\n```>\n"))
+    line = project.place("diagrams/types.md", "```mermaid", occurrence=2)
+    assert_problem(project.check(), line, "never closed", "add")
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "```text\nclass Ghost\n## `gone.py`\n```\n",
+        "```text\n> ```\n## `gone.py`\n```\n",
+        "> ```text\n> class Ghost\n> ```\n",
+        "````text\n```\n## `gone.py`\n````\n",
+        "```class Ghost``` is only text.\n",
+    ],
+    ids=["plain", "quoted-fence-inside", "quoted-block", "longer-fence", "inline-code"],
+)
+def test_other_code_blocks_are_skipped(project, block):
+    """AC-24: the config.py section after the block must still be read."""
+    project.replace("diagrams/types.md", CONFIG_SECTION, block + "\n" + CONFIG_SECTION)
     assert_match(project.check())
 
 
@@ -561,5 +656,5 @@ def test_default_folders_belong_to_the_repository_of_the_script(project):
 
     project.append("repository/src/colab_serve/config.py", "\n\nclass Extra:\n    pass\n")
     result = run(script=script, cwd=project.path("."))
-    assert_problem(result, "Extra")
+    assert_only_problem(result, "Extra")
     assert result.stderr.startswith("src/colab_serve/config.py:")

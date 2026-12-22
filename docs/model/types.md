@@ -2,7 +2,7 @@
 
 One diagram for each module that defines public classes. The boxes show selected members, not all of them. A box without members belongs to another module, or needs none to be understood. Names that start with an underscore are internal to their module.
 
-Solid arrows mean "holds", dashed arrows mean "uses" or "creates", and hollow arrowheads point to the general type.
+An arrow starts at the type whose code has the link. Solid arrows mean "holds", dashed arrows mean "uses" or "creates", and hollow arrowheads point to the general type.
 
 ## `catalog.py`
 
@@ -42,11 +42,9 @@ classDiagram
     }
     Settings --> ModelProfile : model_profile
     Settings --> GPUTierConfig : gpu_tiers
-    GPUTierConfig ..> ModelProfile : computed from
-    GPUTierConfig ..> GPUHardwareSpec : computed from
 ```
 
-A `GPUTierConfig` says how one GPU runs the chosen model: how many requests at once, and how much context for each. The functions in `tier_selector.py` compute it. GPUs that cannot run the model get no tier.
+A `GPUTierConfig` says how one GPU runs the chosen model: how many requests at once, and how much context for each. The functions in `tier_selector.py` compute it from a `ModelProfile` and a `GPUHardwareSpec`; the tier itself keeps no link to them. GPUs that cannot run the model get no tier.
 
 ## `colab_driver.py`
 
@@ -146,7 +144,6 @@ classDiagram
         +agents
         +context
     }
-    PrewarmRequest ..> ColabRuntimeManager : prewarm()
 ```
 
-`PrewarmRequest` is the body of `POST /admin/prewarm`. The other endpoints read the request as plain JSON.
+`PrewarmRequest` is the body of `POST /admin/prewarm`. The endpoint passes its two values to `ColabRuntimeManager.prewarm()`. The chat and completion endpoints read their body as plain JSON, without a type of their own.
