@@ -16,6 +16,9 @@ from colab_serve.config import Settings
 
 DEFAULT_EFFORT_LEVELS: tuple[str, ...] = ("off", "low", "high", "xhigh")
 
+# Room kept free for the reply when choosing a GPU, whatever `max_tokens` the client asks for
+REPLY_RESERVE_TOKENS = 4096
+
 # Re-exported for convenience and tests
 THINKING_SAMPLING_DEFAULTS: dict[str, Any] = dict(QWEN4_THINKING_SAMPLING)
 NON_THINKING_SAMPLING_DEFAULTS: dict[str, Any] = dict(QWEN4_NON_THINKING_SAMPLING)
@@ -118,7 +121,12 @@ def _count_text_chars(obj: Any) -> int:
 
 
 def estimate_required_context(payload: dict[str, Any]) -> int:
-    """Estimate total context tokens (prompt + tools + output headroom) for routing."""
+    """Return the smallest per-slot context (in tokens) a GPU needs to serve this request.
+
+    This is the estimated prompt plus room for a reply, enlarged so that both fill at most 90%
+    of the slot. `max_tokens` and `max_completion_tokens` are ignored on purpose: many clients
+    send a large fixed value, and llama-server accepts any value as long as the prompt fits.
+    """
     chars = 0
     if "messages" in payload:
         chars += _count_text_chars(payload["messages"])
@@ -131,20 +139,19 @@ def estimate_required_context(payload: dict[str, Any]) -> int:
 
     estimated_prompt_tokens = math.ceil(chars / 3.5) + 256
 
-    output_tokens = payload.get("max_completion_tokens") or payload.get("max_tokens")
-    if isinstance(output_tokens, int) and output_tokens > 0:
-        output_headroom = output_tokens
-    else:
-        output_headroom = 4096
-
-    return estimated_prompt_tokens + output_headroom
+    # ceil(needed / 0.9) in integers: a rounding error here would move the exact slot limits.
+    needed = estimated_prompt_tokens + REPLY_RESERVE_TOKENS
+    return (needed * 10 + 8) // 9
 
 
 def normalize_chat_payload(
     payload: dict[str, Any],
     settings: Settings,
 ) -> tuple[dict[str, Any], int, str | None]:
-    """Normalize an incoming OpenAI chat completion payload for llama-server."""
+    """Normalize an incoming OpenAI chat completion payload for llama-server.
+
+    Returns the upstream payload, the smallest slot context it needs, and the reasoning effort.
+    """
     upstream = copy.deepcopy(payload)
     estimated_ctx = estimate_required_context(upstream)
     profile = settings.model_profile
@@ -195,7 +202,10 @@ def normalize_completion_payload(
     payload: dict[str, Any],
     settings: Settings,
 ) -> tuple[dict[str, Any], int]:
-    """Normalize legacy /v1/completions payload for llama-server."""
+    """Normalize legacy /v1/completions payload for llama-server.
+
+    Returns the upstream payload and the smallest slot context it needs.
+    """
     upstream = copy.deepcopy(payload)
     estimated_ctx = estimate_required_context(upstream)
     upstream["model"] = settings.upstream_model_alias

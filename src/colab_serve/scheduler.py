@@ -365,25 +365,50 @@ class ColabRuntimeManager:
                 return candidate
         return None
 
-    def _needs_promotion(self, active: ActiveSession, estimated_ctx: int) -> str | None:
-        total_demand = self._in_flight + len(self._waiters) + 1
-        desired_by_demand = self.select_tier_name(total_demand, estimated_ctx)
+    def _larger_slot_tier(
+        self, active: ActiveSession, concurrent_requests: int, estimated_ctx: int
+    ) -> str | None:
+        """Best available tier above the active one whose slots are larger, if there is any."""
+        cur_rank = TIER_RANK.get(active.tier.name, 0)
+        larger = {
+            name: tier
+            for name, tier in self._settings.gpu_tiers.items()
+            if TIER_RANK.get(name, 0) > cur_rank
+            and tier.max_ctx_per_slot > active.effective_max_ctx_per_slot
+            and not self._is_tier_quota_blocked(name)
+        }
+        if not larger:
+            return None
+        return select_tier_for_demand(
+            larger, concurrent_requests=concurrent_requests, max_required_ctx=estimated_ctx
+        )
 
-        needs_ctx = estimated_ctx > active.effective_max_ctx_per_slot
+    def _needs_promotion(self, active: ActiveSession, estimated_ctx: int) -> str | None:
+        """Return the tier to promote to, or None to serve the request on the active GPU."""
+        total_demand = self._in_flight + len(self._waiters) + 1
+
+        # Stopping the GPU for a long prompt only helps if the next one has larger slots.
+        # Otherwise the prompt is no reason to promote, and only concurrency counts.
+        if estimated_ctx > active.effective_max_ctx_per_slot:
+            target = self._larger_slot_tier(active, total_demand, estimated_ctx)
+            if target is not None:
+                return target
+
         if active.tier.name == "L4":
             needs_slots = total_demand >= self._settings.promote_queue_threshold
         else:
             needs_slots = total_demand > active.bootstrap.parallel_slots
 
-        if needs_slots and not needs_ctx and time.monotonic() < self._promotion_backoff_until:
+        if not needs_slots or time.monotonic() < self._promotion_backoff_until:
             return None
-
-        if not (needs_ctx or needs_slots):
-            return None
+        desired_by_demand = self.select_tier_name(total_demand, estimated_ctx)
         return self._next_higher_available_tier(active.tier.name, desired_by_demand)
 
     async def acquire(self, estimated_ctx: int = 8192) -> ActiveLease:
-        """Acquire a lease to a ready Colab runtime, starting or promoting if needed."""
+        """Acquire a lease to a ready Colab runtime, starting or promoting if needed.
+
+        `estimated_ctx` is the smallest slot context that fits the request, reply room included.
+        """
         highest_tier = self._highest_eligible_tier()
         epoch = self._shutdown_epoch
 
@@ -510,7 +535,7 @@ class ColabRuntimeManager:
                 self._state = RuntimeState.STARTING
 
             logger.info(
-                "Cold-start burst settled: %d request(s), max_ctx=%d -> target tier %s",
+                "Cold-start burst settled: %d request(s), min_slot_ctx=%d -> target tier %s",
                 count,
                 max_ctx,
                 desired_tier,

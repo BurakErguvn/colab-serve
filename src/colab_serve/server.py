@@ -177,7 +177,7 @@ def create_app(
 
         upstream_payload, estimated_ctx, resolved_effort = normalize_chat_payload(payload, cfg)
         logger.info(
-            "chat.completions request: model=%s effort=%s est_ctx=%d stream=%s",
+            "chat.completions request: model=%s effort=%s min_slot_ctx=%d stream=%s",
             payload.get("model"),
             resolved_effort,
             estimated_ctx,

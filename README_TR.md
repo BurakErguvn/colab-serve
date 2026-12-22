@@ -39,7 +39,7 @@ OpenCode, Pi veya orkestratörünüz arka planda `L4`, `A100` ya da `G4` çalı�
     | `3 – 5` | `64K – 128K` | **A100 (40/80 GB)** | `UD-Q4_K_M` | `6 slot / 384K` (40GB/80GB otomatik uyum) |
     | `6+` | `> 128K` | **G4 (96 GB RTX PRO 6000)** | `UD-Q4_K_M` | `8 slot / 512K` (Engram VRAM'de) |
   - **Otomatik kota fallback'i:** `G4 → A100 → L4` (kota doluysa bekleme süresiyle alt karta düşer).
-  - **Sıcak oturumda otomatik terfi (Drain & Promote):** `L4` açıkken ani çoklu agent yükü veya büyük prompt gelirse yeni istekleri kuyrukta tutar, mevcut isteği tamamlayıp `A100`/`G4`'e geçer.
+  - **Sıcak oturumda otomatik terfi (Drain & Promote):** `L4` açıkken ani çoklu agent yükü ya da istek başına düşen bağlama sığmayan bir prompt gelirse yeni istekleri kuyrukta tutar, mevcut isteği tamamlayıp `A100`/`G4`'e geçer. Uzun prompt, yalnızca üst kartta istek başına bağlam daha büyükse geçiş başlatır; `max_tokens` hiçbir zaman başlatmaz.
 - **VPS / FRP / Caddy Yok:** Resmi `google-colab-cli`'nin `colab ssh --proxy-mode` özelliğini OpenSSH `ProxyCommand` olarak kullanır ve uzak `127.0.0.1:18080` portunu doğrudan yerel `127.0.0.1:18080` portuna tüneller.
 - **Hızlı Soğuk Başlatma:** `ggml-org/llama.cpp` GitHub Release'lerinden hazır Ubuntu CUDA binary'sini ve Hugging Face Hub'dan `hf_transfer` ile GGUF dosyalarını doğrudan Colab yerel NVMe SSD'sine indirir (~1.5–3 dk; yavaş Google Drive FUSE darboğazı yok).
 - **Yerleşik Düşünme Gücü Ayarı (`Qwen4-35B-A3B`):** `reasoning_effort` (`off`/`none`, `low`, `high`, `xhigh`), `preserve_thinking`, opsiyonel model alias'ları (`qwen4-35b-a3b:low`, `:high`, `:xhigh`, `:off`) ve istemci elle ezmediyse Qwen4'ün resmi sampling parametrelerini otomatik uygular.
