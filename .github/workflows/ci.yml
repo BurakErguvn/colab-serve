@@ -29,5 +29,8 @@ jobs:
       - name: Run pytest
         run: uv run pytest -v
 
+      - name: Check architecture diagrams
+        run: uv run python scripts/check_model.py
+
       - name: Verify CLI entrypoint
         run: uv run colab-serve --help

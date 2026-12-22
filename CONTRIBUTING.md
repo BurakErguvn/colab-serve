@@ -29,5 +29,6 @@ Thank you for your interest in contributing to **colab-serve**!
 
 - [ ] Tests added or updated and `uv run pytest -v` passes with zero warnings.
 - [ ] `uv run colab-serve --help` exits cleanly.
+- [ ] Diagrams in `docs/model/` match the change and `uv run python scripts/check_model.py` passes.
 - [ ] No secrets, tokens, or personal config paths committed.
 - [ ] Clear PR description explaining the motivation and behavior change.

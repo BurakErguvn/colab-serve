@@ -1,0 +1,52 @@
+# Components
+
+colab-serve runs on your own computer. Only the model runs on Google Colab.
+
+```mermaid
+flowchart TB
+    client["Client<br/>coding agent, script, curl"]
+
+    subgraph local["Your computer"]
+        api["Local API<br/>server.py"]
+        scheduler["Scheduler<br/>scheduler.py"]
+        driver["Colab driver<br/>colab_driver.py"]
+        tunnel["SSH tunnel<br/>ssh process"]
+    end
+
+    subgraph vm["Colab GPU VM"]
+        bootstrap["Bootstrap script<br/>remote_bootstrap.py"]
+        llama["llama-server"]
+    end
+
+    client -->|"1. OpenAI request"| api
+    api -->|"2. acquire a GPU"| scheduler
+    scheduler -->|"3. start or stop a session"| driver
+    driver -->|"4. colab CLI: create the VM, run the script"| bootstrap
+    bootstrap -->|"5. install and start"| llama
+    driver -->|"6. open"| tunnel
+    api -->|"7. forward the request"| tunnel
+    tunnel -->|"8. local port to VM port"| llama
+```
+
+Steps 3 to 6 happen only when no suitable GPU is running. Otherwise the request goes from step 2 straight to step 7. The answer returns through the tunnel and the local API to the client, as a stream if the client asked for one.
+
+- **Local API** accepts OpenAI-style requests, estimates how much context each one needs, and asks the scheduler for a GPU. It holds a lease on that GPU until the answer is complete.
+- **Scheduler** decides when to start, replace and stop a GPU, and which one. It never talks to Colab directly. Its states are in [runtime-states.md](runtime-states.md).
+- **Colab driver** turns those decisions into `colab` and `ssh` commands.
+- **SSH tunnel** makes `llama-server` on the VM reachable at a port on your computer. That port accepts connections only from your own computer.
+- **Bootstrap script** is stored as text inside `remote_bootstrap.py` and runs on the VM. It downloads `llama-server` from GitHub and the model from Hugging Face.
+
+## Where the code is
+
+| Module | Purpose |
+|---|---|
+| `cli.py`, `__main__.py` | The `colab-serve` command. `status` and `stop` call the local API. |
+| `service.py` | Installs colab-serve as a systemd or launchd user service |
+| `server.py` | Local API |
+| `models.py` | Adapts request bodies for `llama-server` and estimates the context they need |
+| `scheduler.py` | Scheduler |
+| `colab_driver.py` | Colab driver and SSH tunnel |
+| `remote_bootstrap.py` | Script that runs on the VM |
+| `config.py` | Settings from the environment and `.env` |
+| `catalog.py` | Known models and Colab GPUs |
+| `tier_selector.py` | Works out which GPUs can run the model, and the cheapest one for the current demand |

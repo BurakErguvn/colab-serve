@@ -25,6 +25,8 @@ flowchart LR
 
 OpenCode, Pi veya orkestratörünüz arka planda `L4`, `A100` ya da `G4` çalıştığını hiç bilmez. Karşısında standart bir OpenAI endpoint'i (`http://127.0.0.1:8000/v1`), **düşünme gücü (`reasoning_effort`)** ve **context window** görür; GPU seçimi, tünel, terfi ve kapanma tamamen `colab-serve` içinde otomatik yürütülür.
 
+Daha ayrıntılı diyagramlar (İngilizce): [docs/model](docs/model/README.md).
+
 ---
 
 ## Öne Çıkan Özellikler
