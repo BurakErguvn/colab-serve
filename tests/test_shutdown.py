@@ -98,7 +98,7 @@ async def test_shutdown_abandons_bootstrap_and_tunnel(kind, step):
 
 async def test_shutdown_does_not_try_the_next_tier():
     b, m = make()
-    b.quota_fail = {"A100"}
+    b.quota_fail = {"L4"}
     b.hold("create")
     request = asyncio.create_task(m.acquire())
     await within(1, b.reached["create"].wait())
@@ -143,20 +143,9 @@ async def _cold_prewarm():
     return b, m, [asyncio.create_task(m.prewarm())]
 
 
-async def _prewarm_replaces_idle_session():
-    b, m = make(preset="devstral-small")
-    await (await m.acquire()).release()
-    return b, m, [asyncio.create_task(m.prewarm(agents=4, context=32768))]
-
-
-async def _prewarm_promotes_leased_session():
-    b, m = make(preset="devstral-small")
-    lease = await m.acquire()
-    request = asyncio.create_task(m.prewarm(agents=4, context=32768))
-    while m.state != RuntimeState.PROMOTING:
-        await asyncio.sleep(0)
-    await lease.release()
-    return b, m, [request]
+async def _prewarm_joins_a_request():
+    b, m = make()
+    return b, m, [asyncio.create_task(m.acquire()), asyncio.create_task(m.prewarm(agents=8))]
 
 
 @pytest.mark.parametrize("end", ["shutdown", "final", "drain"])
@@ -167,8 +156,7 @@ async def _prewarm_promotes_leased_session():
         _two_requests,
         _failing_bootstrap,
         _cold_prewarm,
-        _prewarm_replaces_idle_session,
-        _prewarm_promotes_leased_session,
+        _prewarm_joins_a_request,
     ],
 )
 async def test_shutdown_at_every_tick(scenario: Callable[[], Any], cancel: bool, end: str):
@@ -496,21 +484,6 @@ async def test_drain_keeps_the_leased_session():
     await within(1, m.shutdown(final=True))
     assert_clean(b, m)
     assert b.n("stop") == 1
-
-
-async def test_drain_aborts_a_waiting_promotion():
-    b, m = make(preset="devstral-small")
-    lease = await m.acquire()
-    request = asyncio.create_task(m.prewarm(agents=4, context=32768))
-    while m.state != RuntimeState.PROMOTING:
-        await asyncio.sleep(0)
-    m.begin_drain()
-    await lease.release()
-    await asyncio.sleep(0.05)
-    assert b.n("create") == 1
-    await assert_rejected(request)
-    await within(1, m.shutdown(final=True))
-    assert_clean(b, m)
 
 
 async def test_drain_and_shutdown_share_one_deadline():

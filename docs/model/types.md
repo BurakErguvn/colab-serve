@@ -44,7 +44,7 @@ classDiagram
     Settings --> GPUTierConfig : gpu_tiers
 ```
 
-A `GPUTierConfig` says how one GPU runs the chosen model: how many requests at once, and how much context for each. The functions in `tier_selector.py` compute it from a `ModelProfile` and a `GPUHardwareSpec`; the tier itself keeps no link to them. GPUs that cannot run the model get no tier.
+A `GPUTierConfig` says how one GPU runs the chosen model: how many requests at once, and how much context for each. `llama-server` divides the total context equally, so `max_ctx_per_slot` is always `total_ctx` divided by `parallel_slots`. The functions in `tier_selector.py` compute it from a `ModelProfile` and a `GPUHardwareSpec`; the tier itself keeps no link to them. GPUs that cannot run the model get no tier.
 
 ## `colab_driver.py`
 

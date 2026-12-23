@@ -17,13 +17,13 @@
 ```mermaid
 flowchart LR
     H["OpenCode / Pi / Agent'lar"] -->|"OpenAI API\n(model + reasoning_effort)"| P["colab-serve\nYerel Proxy (127.0.0.1:8000)"]
-    P --> S["İç Otomatik Ölçekleyici\n(Burst Toplama · GPU Seçimi · Terfi · 10 dk Idle Kapanma)"]
+    P --> S["İç Otomatik Ölçekleyici\n(Burst Toplama · GPU Seçimi · Fallback · 10 dk Idle Kapanma)"]
     S -->|"Colab API: açma / silme\ncolab ssh: kurulum ve tünel"| VM["Google Colab GPU VM\n(T4 · L4 · A100 · G4)"]
     HF["Hugging Face Hub\n(huggingface_hub ile GGUF)"] -->|"~1-2 dk taze indirme\nyerel NVMe SSD'ye"| VM
     VM -->|"127.0.0.1:18080\nllama-server"| P
 ```
 
-OpenCode, Pi veya orkestratörünüz arka planda `T4`, `L4`, `A100` ya da `G4` çalıştığını hiç bilmez. Karşısında standart bir OpenAI endpoint'i (`http://127.0.0.1:8000/v1`), **düşünme gücü (`reasoning_effort`)** ve **context window** görür; GPU seçimi, tünel, terfi ve kapanma tamamen `colab-serve` içinde otomatik yürütülür.
+OpenCode, Pi veya orkestratörünüz arka planda `T4`, `L4`, `A100` ya da `G4` çalıştığını hiç bilmez. Karşısında standart bir OpenAI endpoint'i (`http://127.0.0.1:8000/v1`), **düşünme gücü (`reasoning_effort`)** ve **context window** görür; GPU seçimi, tünel ve kapanma tamamen `colab-serve` içinde otomatik yürütülür.
 
 Daha ayrıntılı diyagramlar (İngilizce): [docs/model](docs/model/README.md).
 
@@ -33,17 +33,17 @@ Daha ayrıntılı diyagramlar (İngilizce): [docs/model](docs/model/README.md).
 
 - **Sıfıra Ölçeklenme (10 Dakika Idle Kapanma):** İlk istekte Colab GPU VM'i otomatik açar, aktif istek kalmadıktan **10 dakika** (`600s`, ayarlanabilir) sonra siler. Her oturumun başında/sonunda `colab usage` farkını loglar.
 - **İç Otomatik GPU Ölçekleyici:**
-  - **Soğuk başlangıçta burst toplama (`2.5 sn`):** Orkestratör aynı anda 8 agent gönderdiğinde ilk 2.5 saniyede istekleri toplayıp doğrudan yeterli slotu olan GPU'yu açar.
-  - **Otomatik katman seçimi**, varsayılan model için (`colab-serve plan` her model için gösterir):
-    | Eşzamanlı İstek | Hedef Colab GPU | Quant | Slot / Toplam Context |
+  - **Önce L4:** L4'te çalışabilen her model, kaç istek gelirse gelsin orada başlar. Denemelerimizde Colab'ın gerçekten verdiği GPU L4 oldu; A100 ya da G4 hiç boş çıkmadı. L4 yoksa modeli çalıştırabilen öbür GPU'lar denenir. Varsayılan model için (`colab-serve plan` her model için gösterir):
+    | Sıra | Colab GPU | Quant | Slot / İstek Başına Context |
     | :---: | :---: | :---: | :---: |
-    | `1 – 6` | **A100 (40/80 GB)** | `UD-Q4_K_M` | `6 slot / 384K` |
-    | `7+` | **G4 (96 GB RTX PRO 6000)** | `UD-Q4_K_M` | `8 slot / 512K` |
-
-    Toplam context slotlara eşit bölünür; burada her istek 64K kullanabilir. Seçim şu an daha fazlasını varsayıyor: `colab-serve plan` A100 için 128K, G4 için 256K gösterir ve 128K üstü bir prompt, slotları daha büyük olmadığı halde G4 seçtirir ([#25](https://github.com/BurakErguvn/colab-serve/issues/25)).
-  - **Varsayılan model L4'te başlamaz.** Colab'da çoğu zaman boş A100 ya da G4 bulunmaz; istekler o zaman `503` alır. Bu olursa L4'te de çalışan bir preset kullanın: `gpt-oss-20b` orada denendi; `devstral-small` ve `gemma-4-12b` de sığmalı.
+    | 1 | **L4 (24 GB)** | `UD-IQ4_XS` | `2 slot / 64K` |
+    | 2 | **A100 (40/80 GB)** | `UD-Q4_K_M` | `6 slot / 64K` |
+    | 3 | **G4 (96 GB RTX PRO 6000)** | `UD-Q4_K_M` | `8 slot / 64K` |
+  - **Slotlardan çok istek gelirse fazlası sırada bekler.** Çalışan GPU onları geliş sırasıyla yanıtlar; akışlı istemciler beklerken keepalive yorumu alır. Aynı anda daha çok agent için `gpt-oss-20b` L4'te 4 slot sunar.
+  - **Çalışan GPU, daha büyüğünü aramak için kapatılmaz.** Denemelerimizde Colab ikinci bir GPU vermedi; büyüğünün alınıp alınamayacağı bilinmeden çalışanı kapatmak gerekirdi. Daha büyük GPU'ya geçmek için `colab-serve stop` çalıştırın, sonra [`/admin/prewarm`](#yönetim-http-uçları) ile isteyin.
+  - **Context sınırı:** Her preset'te bir istek, prompt ve yanıt birlikte 64K token kullanabilir (`devstral-2-123b`: 72K; T4'te `gpt-oss-20b`: 56K). Daha uzun prompt `exceed_context_size_error` türünde bir `400` hatası alır, GPU çalışmaya devam eder.
+  - **Soğuk başlangıçta burst toplama (`2.5 sn`):** Birlikte gelen istekler tek açılışı paylaşır; GPU'nun ne kadar context sunması gerektiğini aralarındaki en uzun prompt belirler.
   - **Otomatik fallback:** Colab bir GPU'yu vermezse önce daha ucuz uygun kartlar (en yakın düzeyden başlayarak), sonra daha pahalı olanlar denenir. Verilmeyen kart bir süre atlanır.
-  - **Sıcak oturumda otomatik terfi (Drain & Promote):** Çalışan GPU'nun slotlarına sığmayan ani bir yük ya da istek başına düşen bağlama sığmayan bir prompt gelirse yeni istekleri kuyrukta tutar, süren istekleri tamamlar, çalışan GPU'yu kapatıp daha büyüğünü ister. Önce kapatması gerekir, çünkü denemelerimizde Colab ikinci bir GPU vermedi. `L4` yük nedeniyle ancak 4 istekten itibaren değiştirilir (`COLAB_SERVE_PROMOTE_QUEUE_THRESHOLD`). Uzun prompt, yalnızca üst kartta istek başına bağlam daha büyükse geçiş başlatır; `max_tokens` hiçbir zaman başlatmaz.
 - **VPS / FRP / Caddy Yok:** Resmi `google-colab-cli`'nin `colab ssh --proxy-mode` özelliğini OpenSSH `ProxyCommand` olarak kullanır ve uzak `127.0.0.1:18080` portunu doğrudan yerel `127.0.0.1:18080` portuna tüneller.
 - **Hızlı Soğuk Başlatma:** `ggml-org/llama.cpp` GitHub Release'lerinden hazır Ubuntu CUDA binary'sini ve Hugging Face Hub'dan `huggingface_hub` ile GGUF dosyalarını doğrudan Colab yerel NVMe SSD'sine indirir (L4'te ölçülen toplam açılış yaklaşık 2–4,5 dk; yavaş Google Drive FUSE darboğazı yok).
 - **Yerleşik Düşünme Gücü Ayarı (`Qwen4-35B-A3B`):** `reasoning_effort` (`off`/`none`, `low`, `high`, `xhigh`), `preserve_thinking`, opsiyonel model alias'ları (`qwen4-35b-a3b:low`, `:high`, `:xhigh`, `:off`) ve istemci elle ezmediyse Qwen4'ün resmi sampling parametrelerini otomatik uygular.
@@ -168,7 +168,7 @@ colab-serve çökerse ya da elektrik kesilirse Colab oturumu açık kalabilir. Y
 
 | Preset | Mimari | 4-bit Boyut | Uyumlu Colab GPU'ları | Düşünme | Hugging Face Repo |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| `qwen4-35b-a3b` *(varsayılan)* | 35B MoE + 20B Engram (3.8B aktif) | ~18 GB (+12 GB) | `A100 → G4` | `off/low/high/xhigh` | `unsloth/Qwen4-35B-A3B-GGUF` |
+| `qwen4-35b-a3b` *(varsayılan)* | 35B MoE + 20B Engram (3.8B aktif) | ~18 GB (+12 GB) | `L4 → A100 → G4` | `off/low/high/xhigh` | `unsloth/Qwen4-35B-A3B-GGUF` |
 | `qwen3.6-35b-a3b` | 35B MoE (3B aktif) | ~19 GB | `A100 → G4` | `off/low/high` | `unsloth/Qwen3.6-35B-A3B-GGUF` |
 | `qwen3-coder-30b` | 30.5B MoE (3.3B aktif) | ~17.5 GB | `A100 → G4` | kapalı | `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` |
 | `glm-4.7-flash` | 30B MoE (3B aktif) | ~17.5 GB | `A100 → G4` | `off/low/high` | `unsloth/GLM-4.7-Flash-GGUF` |
@@ -180,6 +180,8 @@ colab-serve çökerse ya da elektrik kesilirse Colab oturumu açık kalabilir. Y
 | `gpt-oss-20b` | 21B MoE (3.6B aktif) | ~12 GB | `T4 → L4 → A100 → G4` | `low/medium/high` | `unsloth/gpt-oss-20b-GGUF` |
 | `gpt-oss-120b` | 117B MoE (5.1B aktif) | ~65 GB | `G4` | `low/medium/high` | `unsloth/gpt-oss-120b-GGUF` |
 | `llama-4-scout` | 109B MoE (17B aktif) | ~60 GB | `G4` | kapalı | `unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF` |
+
+T4'te de çalışan modeller önce L4 ister, T4'ü yalnızca L4 yoksa kullanır.
 
 ---
 
@@ -221,7 +223,7 @@ uv run colab-serve stop --force-colab
 | :--- | :---: | :--- |
 | `/health` | `GET` | Hafif proxy ve oturum durumu |
 | `/admin/status` | `GET` | Aktif GPU, VRAM, slotlar, soğuk başlatma süreleri ve CU geçmişi |
-| `/admin/prewarm` | `POST` | Opsiyonel ön-ısıtma (`{"agents": 8, "context": 65536}`) |
+| `/admin/prewarm` | `POST` | İlk istekten önce GPU açar, örneğin `{"agents": 8, "context": 65536}`. `agents`, L4'ün slotlarından çoksa önce daha büyük GPU istenir. Çalışan GPU olduğu gibi kalır |
 | `/admin/shutdown` | `POST` | Aktif Colab VM'ini anında kapat |
 
 ### GPU Açılırken Akış
@@ -232,7 +234,7 @@ GPU'nun açılması dakikalar sürer. `"stream": true` ile gelen istekte, her 10
 
 ### İstemci Bağlantıyı Kapatınca
 
-İstemcisi kopan istek, `"stream": true` olsun ya da olmasın, hemen sayılmaz olur: sıradan çıkar ya da modele giden bağlantısı kapatılır. Bekleyen başka istek yoksa yeni GPU istenmez, çalışan GPU daha büyüğüyle değiştirilmez. Colab'dan istenmiş GPU'nun açılışı ise sürer; yeniden denediğinizde hazır olur, kimse kullanmazsa boşta kalma süresi dolunca kapanır. `/admin/prewarm` çağrısı bağlantı kopsa da devam eder.
+İstemcisi kopan istek, `"stream": true` olsun ya da olmasın, hemen sayılmaz olur: sıradan çıkar ya da modele giden bağlantısı kapatılır. Bekleyen başka istek yoksa yeni GPU istenmez. Colab'dan istenmiş GPU'nun açılışı ise sürer; yeniden denediğinizde hazır olur, kimse kullanmazsa boşta kalma süresi dolunca kapanır. `/admin/prewarm` çağrısı bağlantı kopsa da devam eder.
 
 ---
 

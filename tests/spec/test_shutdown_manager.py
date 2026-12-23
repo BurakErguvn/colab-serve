@@ -76,7 +76,7 @@ async def test_ac2_shutdown_during_bootstrap_or_tunnel_stops_the_session(env, op
 async def test_ac3_quota_failure_during_shutdown_does_not_try_the_next_tier(env):
     """After a quota failure that races with shutdown, no further GPU tier is attempted."""
     b, m = env.new()
-    b.quota_fail = {"A100"}
+    b.quota_fail = {"L4"}
     b.hold("create")
     req = env.spawn(m.acquire())
     await asyncio.wait_for(b.reached["create"].wait(), 1)
@@ -121,31 +121,11 @@ async def _prewarm(env, b, m):
     return [env.spawn(m.prewarm())]
 
 
-async def _l4_idle_then_prewarm(env, b, m):
-    lease = await idle_session(m)
-    return [env.spawn(m.prewarm(agents=4, context=32768))]
-
-
-async def _l4_leased_then_prewarm(env, b, m):
-    lease = await lease_of(m)
-    task = env.spawn(m.prewarm(agents=4, context=32768))
-    for _ in range(2000):
-        if m.state == RuntimeState.PROMOTING:
-            break
-        await asyncio.sleep(0)
-    else:
-        pytest.fail("the state never became PROMOTING")
-    await asyncio.wait_for(lease.release(), 2)
-    return [task]
-
-
 # id, preset, starter, request variants that cancel the task, expects READY when uncut
 SWEEPS = [
     ("two_acquires", "qwen4-35b-a3b", _two_acquires, [False], True),
     ("bootstrap_failure", "qwen4-35b-a3b", _acquire_with_bootstrap_failure, [False], False),
     ("prewarm", "qwen4-35b-a3b", _prewarm, [False, True], True),
-    ("l4_idle_prewarm", "devstral-small", _l4_idle_then_prewarm, [False, True], True),
-    ("l4_leased_prewarm", "devstral-small", _l4_leased_then_prewarm, [False], True),
 ]
 
 
@@ -471,27 +451,6 @@ async def test_ac26_begin_drain_keeps_a_leased_session_alive(env):
     await asyncio.wait_for(m.shutdown(final=True), 2)
     assert_clean(b, m)
     assert b.n("stop") == 1
-
-
-async def test_ac26_begin_drain_prevents_promotion_after_the_lease_is_released(env):
-    """With begin_drain during a promotion wait, no bigger GPU is requested once the lease ends."""
-    b, m = env.new(preset="devstral-small")
-    lease = await lease_of(m)
-    prewarm = env.spawn(m.prewarm(agents=4, context=32768))
-    for _ in range(2000):
-        if m.state == RuntimeState.PROMOTING:
-            break
-        await asyncio.sleep(0)
-    else:
-        pytest.fail("the state never became PROMOTING")
-    m.begin_drain()
-    await asyncio.wait_for(lease.release(), 2)
-    await asyncio.sleep(0.05)
-    await ticks(30)
-    assert b.n("create") == 1
-    await expect_driver_error(prewarm)
-    await asyncio.wait_for(m.shutdown(final=True), 2)
-    assert_clean(b, m)
 
 
 # --------------------------------------------------------------------------- AC-27

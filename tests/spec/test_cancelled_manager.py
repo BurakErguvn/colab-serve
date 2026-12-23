@@ -1,8 +1,7 @@
 """Runtime manager behaviour when waiting `acquire` and `prewarm` calls are cancelled.
 
-A request that left no longer waits: nobody waiting means no new GPU is requested
-and the running GPU is not replaced, while a GPU already requested finishes
-starting.
+A request that left no longer waits: nobody waiting means no new GPU is
+requested, while a GPU already requested finishes starting.
 """
 
 from __future__ import annotations
@@ -20,22 +19,13 @@ def devstral(env, **overrides):
     return env.new(preset="devstral-small", orphan_check_seconds=0, **overrides)
 
 
-async def promoting(env):
-    """Two leases on an L4 and a third request that made the manager start a promotion."""
-    b, m = devstral(env, drain_timeout_seconds=5)
-    leases = [await lease_of(m), await lease_of(m)]
-    third = env.spawn(m.acquire())
-    await eventually(lambda: m.state == RuntimeState.PROMOTING, what="state PROMOTING")
-    return b, m, leases, third
-
-
 async def got(task, timeout: float = 1.0):
     return await asyncio.wait_for(task, timeout)
 
 
 # --------------------------------------------------------------------------- AC-1
 
-@pytest.mark.parametrize("leavers,tier", [(3, "L4"), (0, "A100")],
+@pytest.mark.parametrize("leavers,tier", [(3, "L4"), (0, "L4")],
                          ids=["three_leave", "nobody_leaves"])
 async def test_ac1_tier_is_chosen_from_the_requests_still_waiting(env, leavers, tier):
     """Cancelled requests leave the queue at once and do not count towards the GPU tier."""
@@ -136,7 +126,7 @@ async def test_ac3_departures_during_the_start_do_not_change_the_selected_tier(e
     b.gates["usage"].set()
 
     lease = await got(tasks[3])
-    assert lease.tier_name == "A100"
+    assert lease.tier_name == "L4"
     assert b.n("create") == 1
     await release(lease)
 
@@ -208,105 +198,6 @@ async def test_ac5_requested_gpu_finishes_starting_and_then_idles_out(env):
     assert b.n("create") == 1
 
 
-# --------------------------------------------------------------------------- AC-6
-
-async def test_ac6_promotion_is_abandoned_when_its_request_leaves(env, caplog):
-    """A promotion nobody needs any more is dropped and the running GPU is kept."""
-    b, m, leases, third = await promoting(env)
-
-    await leave(third)
-    await ticks(5)
-    assert m.state == RuntimeState.READY
-    assert queued(m) == 0
-    assert m.in_flight == 2
-
-    await release(*leases)
-    await asyncio.sleep(0.1)
-    assert m.state == RuntimeState.READY
-    assert m.active_session.tier.name == "L4"
-    assert b.n("stop") == 0
-    assert b.n("create") == 1
-    assert_silent(caplog)
-
-
-async def test_ac6_abandoned_promotion_does_not_delay_the_next_one(env):
-    """A request arriving right after an abandoned promotion promotes without any back-off."""
-    b, m, leases, third = await promoting(env)
-
-    await leave(third)
-    newcomer = env.spawn(m.acquire())
-    await ticks(5)
-    assert m.state == RuntimeState.PROMOTING
-
-    await release(*leases)
-    lease = await got(newcomer)
-    assert lease.tier_name == "A100"
-    assert b.n("stop") == 1
-    await release(lease)
-
-
-# --------------------------------------------------------------------------- AC-7
-
-async def _big_and_small_waiting_on_a_promotion(env):
-    b, m = env.new(preset="qwen4-35b-a3b", orphan_check_seconds=0,
-                   promote_queue_threshold=99, drain_timeout_seconds=5)
-    first = await lease_of(m)
-    assert first.tier_name == "A100"
-    big = env.spawn(m.acquire(estimated_ctx=200000))
-    await eventually(lambda: m.state == RuntimeState.PROMOTING, what="state PROMOTING")
-    small = env.spawn(m.acquire())
-    await ticks(5)
-    assert queued(m) == 2
-    return b, m, first, big, small
-
-
-async def test_ac7a_small_request_is_served_when_the_big_one_leaves(env):
-    """Once the request that needs a bigger GPU leaves, the rest are served by the running one."""
-    b, m, first, big, small = await _big_and_small_waiting_on_a_promotion(env)
-    await leave(big)
-    lease = await got(small)  # the first lease is still held
-    assert lease.tier_name == "A100"
-    assert m.in_flight == 2
-    assert b.n("stop") == 0
-    assert m.state == RuntimeState.READY
-    await release(first, lease)
-
-
-async def test_ac7b_promotion_continues_while_a_request_still_needs_it(env):
-    """A departure that leaves the bigger GPU still needed does not abandon the promotion."""
-    b, m, first, big, small = await _big_and_small_waiting_on_a_promotion(env)
-    await leave(small)
-    await ticks(5)
-    assert m.state == RuntimeState.PROMOTING
-    assert queued(m) == 1
-
-    await release(first)
-    lease = await got(big)
-    assert lease.tier_name == "G4"
-    await release(lease)
-
-
-# --------------------------------------------------------------------------- AC-8
-
-async def test_ac8_leaving_after_the_stop_began_requests_no_new_gpu(env):
-    """A queued request leaves at once during a stop, and no new GPU is requested afterwards."""
-    b, m, leases, third = await promoting(env)
-    b.hold("stop")
-    await release(*leases)
-    await got(b.reached["stop"].wait())
-    assert queued(m) == 1  # the request is in the queue while the stop is under way
-
-    await leave(third)
-    assert queued(m) == 0  # removed without waiting for the stop to finish
-    assert not b.gates["stop"].is_set()
-    b.gates["stop"].set()
-    await eventually(lambda: m.state == RuntimeState.STOPPED, what="state STOPPED")
-    await ticks(30)
-    assert b.n("create") == 1
-    assert not b.server
-    assert m.state == RuntimeState.STOPPED
-
-
 # --------------------------------------------------------------------------- AC-9
 
 @pytest.mark.parametrize("op", ["usage", "create", "bootstrap", "tunnel"])
@@ -374,28 +265,6 @@ async def test_ac9b_prewarm_that_only_joined_a_start_is_an_ordinary_waiter(env):
     assert b.calls == []
 
 
-async def test_ac9c_promotion_begun_by_prewarm_continues_when_everyone_leaves(env):
-    """A promotion begun by prewarm completes even if the prewarm call and all waiters leave."""
-    b, m = devstral(env, drain_timeout_seconds=5)
-    lease = await lease_of(m)
-    assert lease.tier_name == "L4"
-    warm = env.spawn(m.prewarm(agents=4, context=32768))
-    await eventually(lambda: m.state == RuntimeState.PROMOTING, what="state PROMOTING")
-    request = env.spawn(m.acquire())
-    await ticks(5)
-    assert queued(m) == 2
-
-    await leave(warm, request)
-    assert queued(m) == 0
-    await ticks(5)
-    assert m.state == RuntimeState.PROMOTING
-
-    await release(lease)
-    await eventually(
-        lambda: m.state == RuntimeState.READY and m.active_session.tier.name == "A100",
-        2, "a ready A100")
-
-
 # --------------------------------------------------------------------------- AC-10
 
 MODES = ["before", "just_before", "same_turn", "one_turn_later", "30_turns_later"]
@@ -452,19 +321,6 @@ async def test_ac10_cancel_at_every_turn_of_a_start(env, mode):
         second = await _cancel_and_arrive(env, m, first, mode, early)
         leases = await _check_outcome(b, m, first, second, f"k={k}")
         assert b.n("create") == 1, f"k={k}: {b.n('create')} sessions were requested"
-        await release(*leases)
-
-
-@pytest.mark.parametrize("mode", MODES)
-async def test_ac10_cancel_at_every_turn_of_a_promotion(env, mode):
-    """Whatever turn of a promotion the cancel lands on, the next request is served."""
-    for k in range(25):
-        b, m, held, third = await promoting(env)
-        early = env.spawn(m.acquire()) if mode == "before" else None
-        await release(*held)
-        await ticks(k)
-        second = await _cancel_and_arrive(env, m, third, mode, early)
-        leases = await _check_outcome(b, m, third, second, f"k={k}")
         await release(*leases)
 
 

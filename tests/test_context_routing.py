@@ -1,10 +1,10 @@
-"""Tests for the slot size a request needs and for promotions caused by long prompts."""
+"""Tests for the slot size a request needs and for the GPU that a long prompt gets."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator
 
 import httpx
 import pytest
@@ -15,7 +15,7 @@ from colab_serve.models import (
     normalize_chat_payload,
     normalize_completion_payload,
 )
-from colab_serve.scheduler import ActiveLease, ColabRuntimeManager, RuntimeState
+from colab_serve.scheduler import ActiveLease, ColabRuntimeManager
 from colab_serve.server import create_app
 from colab_serve.tier_selector import select_tier_for_demand
 
@@ -39,7 +39,6 @@ def make_tiers(
             quant="Q4_K_M",
             parallel_slots=counts[name],
             total_ctx=counts[name] * slots[name],
-            max_ctx_per_slot=slots[name],
             rank=RANK[name],
             fallback_tiers=(fallback or {}).get(name, names[:i][::-1] + names[i + 1 :]),
         )
@@ -47,13 +46,12 @@ def make_tiers(
     }
 
 
-SMALL = {"T4": 64 * K, "L4": 128 * K}
+SMALL = {"L4": 64 * K, "A100": 128 * K}
 LARGE = {"A100": 128 * K, "G4": 256 * K}
 EQUAL = {"L4": 128 * K, "A100": 128 * K, "G4": 128 * K}
 GROW = {"L4": 128 * K, "A100": 128 * K, "G4": 256 * K}
 
 # Parallel slots per tier
-FEW = {"L4": 2, "A100": 6, "G4": 8}
 MANY = {"L4": 4, "A100": 6, "G4": 8}
 
 
@@ -150,30 +148,13 @@ def test_max_tokens_is_not_added_when_the_client_sends_none():
         assert not {"max_tokens", "max_completion_tokens"} & upstream.keys()
 
 
-# --- Promotion for a long prompt -----------------------------------------------------------------
-
-
-@pytest.mark.parametrize("max_tokens", [1, 32_768])
-@pytest.mark.parametrize(
-    ("slots", "limit", "small", "large"),
-    [(SMALL, 54_886, "T4", "L4"), (LARGE, 113_868, "A100", "G4")],
-)
-async def test_only_a_prompt_that_outgrows_the_slot_promotes(slots, limit, small, large, max_tokens):
-    backend = LedgerBackend()
-    async with running(backend, slots) as mgr:
-        assert await use(mgr, need(300)) == small
-        assert await use(mgr, need(35_256, max_tokens=max_tokens)) == small
-        assert await use(mgr, need(limit, max_tokens=max_tokens)) == small
-        assert (backend.n("create"), backend.n("stop")) == (1, 0)
-
-        assert await use(mgr, need(limit + 1, max_tokens=max_tokens)) == large
-        assert (backend.n("create"), backend.n("stop")) == (2, 1)
+# --- Long prompts --------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("max_tokens", [1, 32_768])
 @pytest.mark.parametrize(
     ("prompt_tokens", "tier"),
-    [(35_256, "T4"), (54_886, "T4"), (54_887, "L4"), (57_344, "L4"), (61_000, "L4")],
+    [(35_256, "L4"), (54_886, "L4"), (54_887, "A100"), (57_344, "A100"), (61_000, "A100")],
 )
 async def test_cold_start_opens_the_tier_the_request_stays_on(prompt_tokens, tier, max_tokens):
     backend = LedgerBackend()
@@ -208,41 +189,6 @@ async def test_long_prompt_keeps_the_gpu_while_the_larger_tier_has_no_quota():
         assert (backend.n("create"), backend.n("stop")) == (2, 0)
 
 
-async def test_promotion_skips_a_blocked_tier_for_a_higher_one_that_fits():
-    """One promotion straight to G4, not a detour over L4, which is larger but still too small."""
-    backend = LedgerBackend()
-    slots = {"T4": 64 * K, "L4": 128 * K, "A100": 256 * K, "G4": 256 * K}
-    async with running(backend, slots) as mgr:
-        assert await use(mgr, need(300)) == "T4"
-        mgr._mark_tier_quota_blocked("A100")
-        assert await use(mgr, need(180_000)) == "G4"
-        assert (backend.n("create"), backend.n("stop")) == (2, 1)
-
-
-@pytest.mark.parametrize("prompt_tokens", [60_000, 125_000])
-async def test_long_prompt_takes_the_cheapest_tier_with_the_slots_it_can_get(prompt_tokens):
-    """125,000 fits no tier, and G4 would not hold it any better than L4 does."""
-    backend = LedgerBackend()
-    async with running(backend, {"T4": 64 * K, **EQUAL}) as mgr:
-        assert await use(mgr, need(300)) == "T4"
-        assert [await use(mgr, need(prompt_tokens)) for _ in range(2)] == ["L4", "L4"]
-        assert (backend.n("create"), backend.n("stop")) == (2, 1)
-
-
-async def test_context_promotion_ignores_the_fallback_order_of_a_blocked_tier():
-    """The blocked G4 lists the old GPU first; following that would reopen it forever."""
-    backend = LedgerBackend()
-    slots = {"L4": 128 * K, "A100": 192 * K, "G4": 256 * K}
-    async with running(backend, slots, fallback={"G4": ["L4", "A100"]}) as mgr:
-        assert await use(mgr, need(300)) == "L4"
-        mgr._mark_tier_quota_blocked("G4")
-        assert [await use(mgr, need(200_000)) for _ in range(2)] == ["A100", "A100"]
-        assert (backend.n("create"), backend.n("stop")) == (2, 1)
-
-
-# --- Promotion for concurrency -------------------------------------------------------------------
-
-
 async def hold(mgr: ColabRuntimeManager, *ctxs: int) -> list[ActiveLease]:
     return [await asyncio.wait_for(mgr.acquire(estimated_ctx=ctx), 1) for ctx in ctxs]
 
@@ -252,110 +198,14 @@ async def release(leases: list[ActiveLease]) -> None:
         await lease.release()
 
 
-async def until(condition: Callable[[], bool]) -> None:
-    async with asyncio.timeout(1):
-        while not condition():
-            await asyncio.sleep(0)
-
-
-async def test_drain_backoff_applies_to_a_prompt_that_no_tier_can_help():
-    backend = LedgerBackend()
-    slots = {"L4": 128 * K, "A100": 128 * K}
-    async with running(backend, slots, parallel=FEW, drain_timeout_seconds=0.3) as mgr:
-        held = await hold(mgr, need(300), need(300))
-        third = asyncio.create_task(mgr.acquire(need(125_000)))
-        await until(lambda: mgr.state == RuntimeState.PROMOTING)
-
-        lease = await asyncio.wait_for(third, 1.5)
-        assert lease.tier_name == "L4"
-        assert (backend.n("create"), backend.n("stop")) == (1, 0)
-        await release([*held, lease])
-
-
-async def test_concurrency_still_promotes_to_a_tier_with_equal_slots():
-    backend = LedgerBackend()
-    slots = {"L4": 128 * K, "A100": 128 * K}
-    async with running(backend, slots, parallel=FEW) as mgr:
-        held = await hold(mgr, need(300), need(300))
-        third = asyncio.create_task(use(mgr, need(125_000)))
-        await until(lambda: mgr.state == RuntimeState.PROMOTING)
-        await release(held)
-        assert await asyncio.wait_for(third, 1) == "A100"
-        assert (backend.n("create"), backend.n("stop")) == (2, 1)
-
-
 @pytest.mark.parametrize("prompt_tokens", [300, 113_868, 113_869, 125_000])
 async def test_oversized_prompt_does_not_promote_while_a_slot_is_free(prompt_tokens):
     backend = LedgerBackend()
-    async with running(backend, EQUAL, parallel=MANY, promote_queue_threshold=4) as mgr:
+    async with running(backend, EQUAL, parallel=MANY) as mgr:
         held = await hold(mgr, *[need(300)] * 3)
         assert await use(mgr, need(prompt_tokens)) == "L4"
         assert (backend.n("create"), backend.n("stop")) == (1, 0)
         await release(held)
-
-
-@pytest.mark.parametrize("prompt_tokens", [300, 113_868, 113_869, 125_000])
-async def test_oversized_prompt_does_not_make_a_concurrency_promotion_bigger(prompt_tokens):
-    backend = LedgerBackend()
-    async with running(backend, EQUAL, parallel=FEW, promote_queue_threshold=4) as mgr:
-        held = await hold(mgr, *[need(300)] * 3)
-        fourth = asyncio.create_task(use(mgr, need(prompt_tokens)))
-        await until(lambda: mgr.state == RuntimeState.PROMOTING)
-        await release(held)
-        assert await asyncio.wait_for(fourth, 1) == "A100"
-        assert (backend.n("create"), backend.n("stop")) == (2, 1)
-
-
-async def promote_with_late_request(
-    mgr: ColabRuntimeManager, held: list[ActiveLease], late_ctx: int
-) -> list[str]:
-    """Start a concurrency promotion, queue one more request, then let the GPU drain."""
-    third = asyncio.create_task(use(mgr, need(300)))
-    await until(lambda: mgr.state == RuntimeState.PROMOTING)
-    late = asyncio.create_task(use(mgr, late_ctx))
-    await until(lambda: mgr.get_status()["queued"] == 2)
-    await release(held)
-    return await asyncio.wait_for(asyncio.gather(third, late), 1)
-
-
-@pytest.mark.parametrize(
-    ("slots", "prompt_tokens", "tier"),
-    [
-        (EQUAL, 125_000, "A100"),
-        (GROW, 113_868, "A100"),
-        (GROW, 125_000, "G4"),
-        (GROW, 400_000, "G4"),
-    ],
-)
-async def test_late_request_raises_the_target_only_for_larger_slots(slots, prompt_tokens, tier):
-    backend = LedgerBackend()
-    async with running(backend, slots, parallel=FEW) as mgr:
-        held = await hold(mgr, need(300), need(300))
-        assert await promote_with_late_request(mgr, held, need(prompt_tokens)) == [tier, tier]
-        assert (backend.n("create"), backend.n("stop")) == (2, 1)
-
-
-async def test_late_request_does_not_raise_the_target_to_a_tier_without_quota():
-    backend = LedgerBackend()
-    backend.quota_fail = {"G4"}
-    async with running(backend, GROW, fallback={"G4": ["L4", "A100"]}, parallel=FEW) as mgr:
-        held = await hold(mgr, need(180_000), need(300))
-        assert [lease.tier_name for lease in held] == ["L4", "L4"]
-        tiers = await promote_with_late_request(mgr, held, need(180_000))
-        assert tiers == ["A100", "A100"]
-        assert (backend.n("create"), backend.n("stop")) == (3, 1)
-
-
-async def test_waiting_requests_never_lower_the_target_of_a_prewarm():
-    backend = LedgerBackend()
-    async with running(backend, GROW, parallel=FEW) as mgr:
-        held = await hold(mgr, need(300))
-        prewarm = asyncio.create_task(mgr.prewarm(agents=8, context=1024))
-        await until(lambda: mgr.state == RuntimeState.PROMOTING)
-        await release(held)
-        status = await asyncio.wait_for(prewarm, 1)
-        assert status["active_session"]["tier"] == "G4"
-        assert (backend.n("create"), backend.n("stop")) == (2, 1)
 
 
 # --- Interfaces that take a slot size, and the HTTP path -----------------------------------------
@@ -363,11 +213,11 @@ async def test_waiting_requests_never_lower_the_target_of_a_prewarm():
 
 async def test_explicit_slot_sizes_get_no_extra_margin():
     tiers = make_tiers(SMALL)
-    assert select_tier_for_demand(tiers, 1, 65_536) == "T4"
-    assert select_tier_for_demand(tiers, 1, 65_537) == "L4"
+    assert select_tier_for_demand(tiers, 1, 65_536) == "L4"
+    assert select_tier_for_demand(tiers, 1, 65_537) == "A100"
     async with running(LedgerBackend(), SMALL) as mgr:
         status = await asyncio.wait_for(mgr.prewarm(agents=1, context=65_536), 1)
-        assert status["active_session"]["tier"] == "T4"
+        assert status["active_session"]["tier"] == "L4"
 
 
 async def test_http_requests_with_large_max_tokens_stay_on_the_running_gpu():
@@ -383,5 +233,5 @@ async def test_http_requests_with_large_max_tokens_stay_on_the_running_gpu():
             ):
                 resp = await asyncio.wait_for(client.post(path, json=body), 5)
                 assert resp.status_code == 502  # the fake backend runs no model server
-        assert app.state.manager.active_session.tier.name == "T4"
+        assert app.state.manager.active_session.tier.name == "L4"
         assert (backend.n("create"), backend.n("stop")) == (1, 0)

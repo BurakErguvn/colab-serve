@@ -17,7 +17,7 @@ Works with **any Hugging Face GGUF model** via `llama.cpp`, with **`Qwen4-35B-A3
 ```mermaid
 flowchart LR
     H["OpenCode / Pi / Agents"] -->|"OpenAI API\n(model + reasoning_effort)"| P["colab-serve\nLocal Proxy (127.0.0.1:8000)"]
-    P --> S["Internal Auto-Scaler\n(Coalesce · Tiering · Promote · 10m Idle Reaper)"]
+    P --> S["Internal Auto-Scaler\n(Coalesce · Tiering · Fallback · 10m Idle Reaper)"]
     S -->|"Colab API: create / delete\ncolab ssh: setup and tunnel"| VM["Google Colab GPU VM\n(T4 · L4 · A100 · G4)"]
     HF["Hugging Face Hub\n(GGUF via huggingface_hub)"] -->|"~1-2 min fresh pull\nto local NVMe"| VM
     VM -->|"127.0.0.1:18080\nllama-server"| P
@@ -33,17 +33,17 @@ More detailed diagrams: [docs/model](docs/model/README.md).
 
 - **Scale-to-Zero with Idle Reaper:** Provisions a Colab GPU VM on the first request and automatically deletes it after **10 minutes** (`600s`, configurable) of zero active requests. Logs real compute-unit (`colab usage`) consumption per session.
 - **Internal Dynamic GPU Auto-Scaler:**
-  - **Cold-start burst coalescing (`2.5s`):** Collects simultaneous requests from a multi-agent orchestrator before provisioning, so an 8-agent burst goes straight to a GPU with enough slots.
-  - **Automatic tier selection**, here for the default model (`colab-serve plan` shows it for any model):
-    | Concurrent Requests | Target Colab GPU | Quant | Slots / Total Context |
+  - **L4 first:** every model that runs on an L4 starts there, however many requests arrive. L4 is the GPU that Colab actually gave us in our tests; an A100 or G4 was never available. If there is no L4, the other GPUs that can run the model are tried. For the default model (`colab-serve plan` shows it for any model):
+    | Order | Colab GPU | Quant | Slots / Context per Request |
     | :---: | :---: | :---: | :---: |
-    | `1 – 6` | **A100 (40/80 GB)** | `UD-Q4_K_M` | `6 slots / 384K` |
-    | `7+` | **G4 (96 GB RTX PRO 6000)** | `UD-Q4_K_M` | `8 slots / 512K` |
-
-    The total context is divided equally between the slots, so each request can use 64K here. The selection currently assumes more: `colab-serve plan` shows 128K for A100 and 256K for G4, and a prompt above 128K selects G4 although its slots are not larger ([#25](https://github.com/BurakErguvn/colab-serve/issues/25)).
-  - **The default model does not start on L4.** Colab often has no free A100 or G4; requests then get a `503`. If that happens, use a preset that also runs on L4: `gpt-oss-20b` has been tested there; `devstral-small` and `gemma-4-12b` should fit as well.
+    | 1 | **L4 (24 GB)** | `UD-IQ4_XS` | `2 slots / 64K` |
+    | 2 | **A100 (40/80 GB)** | `UD-Q4_K_M` | `6 slots / 64K` |
+    | 3 | **G4 (96 GB RTX PRO 6000)** | `UD-Q4_K_M` | `8 slots / 64K` |
+  - **More requests than slots wait their turn.** The running GPU answers them in order of arrival, and streaming clients get a keepalive comment while they wait. For more agents at the same time, `gpt-oss-20b` has 4 slots on L4.
+  - **A running GPU is never stopped to look for a larger one.** Colab refused a second GPU in our tests, so the working one would have to stop before anyone knows whether the larger one is available. To move to a larger GPU, run `colab-serve stop` and then ask for it with [`/admin/prewarm`](#admin-http-endpoints).
+  - **Context limit:** a request can use 64K tokens, prompt and answer together, with every preset (`devstral-2-123b`: 72K; `gpt-oss-20b` on T4: 56K). A longer prompt gets a `400` error with the type `exceed_context_size_error`, and the GPU keeps running.
+  - **Cold-start burst coalescing (`2.5s`):** Requests that arrive together share one start, and the longest prompt among them decides how much context the GPU needs.
   - **Automatic fallback:** When Colab refuses a GPU, the next cheaper eligible tiers are tried, then the more expensive ones. The refused tier is then skipped for a while.
-  - **Warm-session auto-promotion (Drain & Promote):** If a burst arrives that the running GPU has too few slots for, or a prompt that does not fit its per-request context, `colab-serve` queues new requests, drains in-flight ones, stops the running GPU, and requests a bigger one. The running GPU has to stop first, because Colab refused a second GPU in our tests. An `L4` is only replaced because of load from 4 requests on (`COLAB_SERVE_PROMOTE_QUEUE_THRESHOLD`). A long prompt only triggers this when a higher tier has a larger context per request; `max_tokens` never does.
 - **Zero VPS / FRP / Caddy:** Uses official `google-colab-cli`'s `colab ssh --proxy-mode` as an OpenSSH `ProxyCommand` to forward remote `127.0.0.1:18080` directly to local `127.0.0.1:18080`.
 - **Fast Cold Start via Hugging Face + Prebuilt CUDA `llama-server`:** Pulls the matching Ubuntu CUDA release tarball from `ggml-org/llama.cpp` and downloads GGUF shards straight to Colab's local NVMe SSD using `huggingface_hub` (about 2–4.5 min total cold start measured on L4, avoiding slow Google Drive FUSE random I/O).
 - **First-Class Reasoning Controls (`Qwen4-35B-A3B`):** Supports `reasoning_effort` (`off`/`none`, `low`, `high`, `xhigh`), `preserve_thinking`, convenience model aliases (`qwen4-35b-a3b:low`, `:high`, `:xhigh`, `:off`), and automatic Qwen4 sampling defaults when not overridden by the client.
@@ -168,7 +168,7 @@ If colab-serve crashes or the computer loses power, the Colab session may keep r
 
 | Preset | Architecture | 4-bit Size | Eligible Colab GPUs | Reasoning | Hugging Face Repo |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| `qwen4-35b-a3b` *(default)* | 35B MoE + 20B Engram (3.8B active) | ~18 GB (+12 GB) | `A100 → G4` | `off/low/high/xhigh` | `unsloth/Qwen4-35B-A3B-GGUF` |
+| `qwen4-35b-a3b` *(default)* | 35B MoE + 20B Engram (3.8B active) | ~18 GB (+12 GB) | `L4 → A100 → G4` | `off/low/high/xhigh` | `unsloth/Qwen4-35B-A3B-GGUF` |
 | `qwen3.6-35b-a3b` | 35B MoE (3B active) | ~19 GB | `A100 → G4` | `off/low/high` | `unsloth/Qwen3.6-35B-A3B-GGUF` |
 | `qwen3-coder-30b` | 30.5B MoE (3.3B active) | ~17.5 GB | `A100 → G4` | off | `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` |
 | `glm-4.7-flash` | 30B MoE (3B active) | ~17.5 GB | `A100 → G4` | `off/low/high` | `unsloth/GLM-4.7-Flash-GGUF` |
@@ -180,6 +180,8 @@ If colab-serve crashes or the computer loses power, the Colab session may keep r
 | `gpt-oss-20b` | 21B MoE (3.6B active) | ~12 GB | `T4 → L4 → A100 → G4` | `low/medium/high` | `unsloth/gpt-oss-20b-GGUF` |
 | `gpt-oss-120b` | 117B MoE (5.1B active) | ~65 GB | `G4` | `low/medium/high` | `unsloth/gpt-oss-120b-GGUF` |
 | `llama-4-scout` | 109B MoE (17B active) | ~60 GB | `G4` | off | `unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF` |
+
+Models that also run on a T4 ask for an L4 first and use the T4 only if no L4 is available.
 
 ---
 
@@ -221,7 +223,7 @@ uv run colab-serve stop --force-colab
 | :--- | :---: | :--- |
 | `/health` | `GET` | Lightweight proxy & runtime state |
 | `/admin/status` | `GET` | Active GPU, VRAM, slots, cold-start timings, and CU delta history |
-| `/admin/prewarm` | `POST` | Optional pre-warm hint (`{"agents": 8, "context": 65536}`) |
+| `/admin/prewarm` | `POST` | Starts a GPU before the first request, e.g. `{"agents": 8, "context": 65536}`. With more `agents` than an L4 has slots, a larger GPU is requested first. A GPU that is already running is kept |
 | `/admin/shutdown` | `POST` | Immediately tear down the active Colab VM |
 
 ### Streaming While a GPU Starts
@@ -232,7 +234,7 @@ The first comment starts the response with status 200. If no GPU can be allocate
 
 ### When a Client Disconnects
 
-A request whose client disconnects, with or without `"stream": true`, stops counting at once: it leaves the queue, or its connection to the model is closed. If nobody else is waiting, no GPU is requested and a running GPU is not replaced by a larger one. A GPU that Colab has already been asked for still starts, so that a retry finds it ready, and stops after the idle timeout if nobody uses it. A disconnected `/admin/prewarm` call keeps going.
+A request whose client disconnects, with or without `"stream": true`, stops counting at once: it leaves the queue, or its connection to the model is closed. If nobody else is waiting, no GPU is requested. A GPU that Colab has already been asked for still starts, so that a retry finds it ready, and stops after the idle timeout if nobody uses it. A disconnected `/admin/prewarm` call keeps going.
 
 ---
 

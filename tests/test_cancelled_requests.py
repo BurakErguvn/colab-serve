@@ -41,7 +41,7 @@ def _clean_environment(monkeypatch):
 
 
 def make(**overrides: Any) -> tuple[LedgerBackend, ColabRuntimeManager]:
-    values = dict(preset="devstral-small", drain_timeout_seconds=5, orphan_check_seconds=0)
+    values = dict(preset="devstral-small", orphan_check_seconds=0)
     backend = LedgerBackend()
     return backend, ColabRuntimeManager(make_settings(**(values | overrides)), backend)
 
@@ -67,16 +67,6 @@ def leases(*tasks: asyncio.Task[ActiveLease]) -> list[ActiveLease]:
 
 def problems(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-
-
-async def promoting(**overrides: Any) -> tuple[Any, ColabRuntimeManager, list[Any], asyncio.Task]:
-    """Two leases on an L4, and a third request that waits for them to end to get an A100."""
-    b, m = make(**overrides)
-    held = [await within(m.acquire()) for _ in range(2)]
-    third = asyncio.create_task(m.acquire())
-    await ticks(3)
-    assert (m.state, queued(m)) == (RuntimeState.PROMOTING, 1)
-    return b, m, held, third
 
 
 # --- Starts ---------------------------------------------------------------------------------
@@ -133,7 +123,7 @@ async def test_another_request_is_served_whenever_the_first_one_leaves(quota_fai
         assert len(b.server) == 1, k
 
 
-@pytest.mark.parametrize("leaving, tier, queue", [(0, "A100", 4), (3, "L4", 1)])
+@pytest.mark.parametrize("leaving, tier, queue", [(0, "L4", 4), (3, "L4", 1)])
 async def test_the_gpu_is_chosen_for_those_who_stay(leaving, tier, queue):
     b, m = make(burst_coalesce_seconds=0.3)
     requests = [asyncio.create_task(m.acquire()) for _ in range(4)]
@@ -204,117 +194,18 @@ async def test_leaving_during_a_shutdown_changes_nothing():
             await lease.release()
 
 
-async def test_leaving_after_the_service_began_to_exit():
-    b, m, held, third = await promoting()
+async def test_leases_outlive_the_begin_of_the_service_exit():
+    b, m = make()
+    for _ in range(2):
+        await within(m.acquire())
     m.begin_drain()
-    third.cancel()
-    await asyncio.wait([third])
     await ticks(ENOUGH)
     assert (m.state, m.in_flight, b.n("stop")) == (RuntimeState.READY, 2, 0)
     with pytest.raises(ColabDriverError):
         await within(m.acquire())
 
 
-# --- Promotions -----------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("arrival", [None, 0, 1, 4])
-async def test_leaving_at_every_turn_of_a_promotion(arrival, caplog):
-    kept = set()
-    for k in range(-3, 40):  # event loop turns from the end of the last answer
-        b, m, held, third = await promoting()
-        if k < 0:
-            third.cancel()
-            await ticks(-k)
-        for lease in held:
-            await lease.release()
-        await ticks(k)
-        third.cancel()
-        requests = [third]
-        if arrival is not None:
-            await ticks(arrival)
-            requests.append(asyncio.create_task(m.acquire()))
-        await asyncio.wait(requests, timeout=1)
-        await ticks(ENOUGH)
-        await ticks(ENOUGH)
-
-        assert all(request.done() for request in requests), k
-        assert arrival is None or leases(requests[-1]), k
-        assert m.in_flight == len(leases(*requests)), k
-        assert queued(m) == 0, k
-        assert len(b.server) == (1 if m.state == RuntimeState.READY else 0), k
-        assert arrival is None or m.state == RuntimeState.READY, k
-        assert b.n("create") <= (2 if arrival is None else 3), k
-        kept.add(b.n("stop"))
-    assert kept == {0, 1}, "the old GPU was kept for some turns and stopped for others"
-    assert not problems(caplog)
-
-
-async def test_leaving_while_the_old_gpu_is_being_stopped(caplog):
-    b, m, held, third = await promoting()
-    b.hold("stop")
-    for lease in held:
-        await lease.release()
-    await within(b.reached["stop"].wait())
-    await cancelled(third)
-    assert m._lock.locked()  # leaving does not wait for whoever holds it
-    assert (m.state, queued(m)) == (RuntimeState.PROMOTING, 0)
-    b.gates["stop"].set()
-    await ticks(ENOUGH)
-    assert (m.state, b.n("create"), b.server) == (RuntimeState.STOPPED, 1, set())
-    assert not problems(caplog)
-
-
-async def test_a_dropped_promotion_leaves_nothing_behind(caplog):
-    b, m, held, third = await promoting(drain_timeout_seconds=0.3)
-    await cancelled(third)
-    assert m.state == RuntimeState.READY
-    await asyncio.sleep(0.4)  # the drain would have timed out by now
-    assert not problems(caplog)
-    assert m._promotion_backoff_until == 0.0
-
-    again = asyncio.create_task(m.acquire())  # no waiting period before the next promotion
-    await ticks(3)
-    assert m.state == RuntimeState.PROMOTING
-    for lease in held:
-        await lease.release()
-    assert (await within(again)).tier_name == "A100"
-
-
-async def test_remaining_requests_are_considered_in_their_order():
-    b, m = make(preset="qwen4-35b-a3b", promote_queue_threshold=99)
-    held = await within(m.acquire())
-    slots = held._session.bootstrap.parallel_slots
-    large = asyncio.create_task(m.acquire(estimated_ctx=200000))
-    await ticks(3)
-    small = [asyncio.create_task(m.acquire()) for _ in range(slots)]
-    await ticks(3)
-    assert queued(m) == 1 + slots
-
-    await cancelled(large)
-    await ticks(10)
-    # One slot is taken, so all but the last request fit on the running GPU.
-    assert [task.done() for task in small] == [True] * (slots - 1) + [False]
-    assert (m.in_flight, b.n("stop")) == (slots, 0)
-    await cancelled(small[-1])
-    await ticks(5)
-    assert (m.state, queued(m), b.n("stop")) == (RuntimeState.READY, 0, 0)
-
-
-async def test_several_requests_leave_a_promotion_at_once():
-    b, m, held, third = await promoting()
-    others = [asyncio.create_task(m.acquire()) for _ in range(3)]
-    await ticks(3)
-    assert queued(m) == 4
-    third.cancel()
-    others[0].cancel()
-    others[2].cancel()
-    await ticks(10)
-    assert (m.state, queued(m)) == (RuntimeState.PROMOTING, 1)
-    for lease in held:
-        await lease.release()
-    assert (await within(others[1])).tier_name == "A100"
-    assert (m.in_flight, len(b.server)) == (1, 1)
+# --- Prewarm --------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("step", ["usage", "create", "bootstrap", "tunnel"])
@@ -333,16 +224,16 @@ async def test_a_start_for_a_prewarm_ignores_who_leaves(step):
     assert (m.state, b.n("create"), b.n("stop")) == (RuntimeState.READY, 1, 0)
 
 
-async def test_a_promotion_for_a_prewarm_ignores_who_leaves():
+async def test_only_the_start_for_a_prewarm_ignores_who_leaves():
     b, m = make()
-    held = await within(m.acquire())
+    b.hold("usage")
     prewarm = asyncio.create_task(m.prewarm(agents=4, context=32768))
     await ticks(3)
     request = asyncio.create_task(m.acquire())
-    await ticks(3)
+    await within(b.reached["usage"].wait())
     await cancelled(request, prewarm)
-    assert (m.state, queued(m)) == (RuntimeState.PROMOTING, 0)
-    await held.release()
+    assert (m.state, queued(m)) == (RuntimeState.STARTING, 0)
+    b.gates["usage"].set()
     await ticks(ENOUGH)
     assert m.active_session is not None and m.active_session.tier.name == "A100"
 
@@ -379,7 +270,7 @@ async def test_a_prewarm_that_joined_a_request_counts_like_one():
 @pytest.mark.parametrize("turns", [0, 1, 2])
 @pytest.mark.parametrize("cancel_first", [True, False])
 async def test_leaving_while_the_lock_is_handed_over(turns, cancel_first):
-    b, m = make(promote_queue_threshold=99)
+    b, m = make()
     held = await within(m.acquire())
     await m._lock.acquire()
     leaving, staying = [asyncio.create_task(m.acquire()) for _ in range(2)]

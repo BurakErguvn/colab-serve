@@ -22,8 +22,8 @@
         "qwen4-35b-a3b": {
           "name": "Qwen4-35B-A3B (Auto GPU)",
           "limit": {
-            "context": 262144,
-            "output": 32768
+            "context": 65536,
+            "output": 16384
           },
           "capabilities": {
             "tools": true,
