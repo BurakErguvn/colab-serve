@@ -629,6 +629,12 @@ def test_check_with_everything_in_place(commands, capfd):
     assert commands.ops("list") == 1 and commands.ops("create") == 0
 
 
+def test_check_names_the_supported_version_of_a_missing_colab(commands, monkeypatch, capfd):
+    monkeypatch.setenv("COLAB_SERVE_COLAB_BINARY", str(commands.root / "missing"))
+    assert cli.main(["check"]) == 1
+    assert "uv tool install google-colab-cli==0.8.1" in capfd.readouterr().out
+
+
 def test_check_reports_every_problem(commands, monkeypatch, capfd):
     monkeypatch.delenv(VARIABLE)
     (path,) = (commands.root / "venv" / "lib").glob("python3*/site-packages/colab_cli/state.py")
@@ -678,6 +684,8 @@ def test_service_definitions():
         (None, None, None, None, True),
         # The file beats the variable, as it does in a systemd unit.
         ("from-shell", None, "from-file", {"linux": "from-shell", "darwin": "from-file"}, False),
+        ("from-shell", None, "My Project", {"linux": "from-shell"}, True),
+        ("from-shell", None, "", {"linux": "from-shell"}, True),
         ("from-shell", "", None, "from-shell", {"linux": True, "darwin": False}),
     ],
 )

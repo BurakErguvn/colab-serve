@@ -96,6 +96,8 @@ uv run colab-serve check
 
 Bu komut oturumlarınızı Colab API'sine de sorar. GPU açmaz.
 
+Arka plan servisi (6. adım) zaten kuruluysa önce `uv run colab-serve service restart` çalıştırın: çalışan servis `.env` değişikliklerini görmez.
+
 ### 5. Yerel OpenAI Proxy'yi Başlatma
 
 **Varsayılan hazır profil (`Qwen4-35B-A3B`):**

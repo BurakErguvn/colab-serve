@@ -125,7 +125,7 @@ def _cmd_check(settings: Settings) -> int:
     else:
         print(
             f"[FAIL] '{settings.colab_binary}' not found in PATH. "
-            "Install with: uv tool install google-colab-cli"
+            "Install with: uv tool install google-colab-cli==0.8.1"
         )
         return 1
 
@@ -331,7 +331,7 @@ def _service_project(env_file: Path | None) -> tuple[str | None, str | None]:
     local = read(Path(".env"))
     given = read(env_file) if env_file is not None else local
     if sys.platform == "darwin":  # launchd cannot read a file
-        written = (clean_project_id(given) if env_file is not None else None) or own
+        written = own if env_file is None or given is None else clean_project_id(given)
         return written, written or clean_project_id(local)
     # In a systemd unit, the file wins over the variables that are written there.
     return own, clean_project_id(given if given is not None else own or local)

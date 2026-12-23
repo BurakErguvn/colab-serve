@@ -102,7 +102,6 @@ class Session:
             error = dict(code=6, message="exists")
         elif not error:
             (D / "server" / name).write_text(J.dumps(body["runtimeSpec"]))
-            (D / "known" / name).touch()
         (D / "ops" / op).write_text(J.dumps(dict(name=name, error=error)))
         return 200, dict(name="operations/" + op, metadata=dict(runtime="runtimes/" + name))
     def poll(self, op, query, body):
@@ -120,8 +119,7 @@ class Session:
         return 200, dict(runtimes=[runtime(n) for n in names]) if names else {{}}
     def delete(self, name, query, body):
         found = (D / "server" / name).exists()
-        for place in ("server", "known"):
-            (D / place / name).unlink(missing_ok=True)
+        (D / "server" / name).unlink(missing_ok=True)
         if not found and str(query.get("allowMissing")).lower() != "true":
             return 404, dict(error=dict(code=404, status="NOT_FOUND"))
         return 200, {{}}
@@ -215,7 +213,7 @@ os.execv({ssh!r}, [{ssh!r}, *sys.argv[1:]])
 
 def render_api(workdir: Path) -> Path:
     """Fake Google Colab API behind a fake `colab` installation. Returns the `colab` script."""
-    for name in ("server", "known", "ops", "tokens"):
+    for name in ("server", "ops", "tokens"):
         (workdir / name).mkdir(parents=True, exist_ok=True)
     venv.create(workdir / "venv", symlinks=True, with_pip=False)
     python = workdir / "venv" / "bin" / "python"

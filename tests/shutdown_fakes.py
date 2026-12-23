@@ -199,15 +199,15 @@ class FakeCommands:
     def leaked(self) -> list[str]:
         return os.listdir(self.root / "server")
 
-    def pids(self, cmd: str | None = None) -> list[int]:
+    def pids(self, cmd: str | None = None, event: str = "start") -> list[int]:
         calls = self.root / "calls.jsonl"
         if not calls.exists():
             return []
         # The last line may still be being written.
         lines = calls.read_text().split("\n")[:-1]
         entries = [json.loads(line) for line in lines]
-        starts = (e for e in entries if e["event"] == "start")
-        return [e["pid"] for e in starts if cmd is None or e["cmd"] == cmd]
+        entries = [e for e in entries if e["event"] == event]
+        return [e["pid"] for e in entries if cmd is None or e["cmd"] == cmd]
 
     async def started(self, cmd: str) -> int:
         deadline = time.monotonic() + 10

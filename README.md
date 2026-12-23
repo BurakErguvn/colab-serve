@@ -96,6 +96,8 @@ uv run colab-serve check
 
 This also asks the Colab API for your sessions. It does not start a GPU.
 
+If the background service (step 6) is already installed, run `uv run colab-serve service restart` first: a running service does not notice changes in `.env`.
+
 ### 5. Start the Local OpenAI Proxy
 
 **Default flagship preset (`Qwen4-35B-A3B`):**

@@ -22,6 +22,7 @@ import pytest
 from tests.spec.api_fakes import PROJECT
 from tests.spec.fake_scripts import (
     free_port,
+    has_end_record,
     hold,
     is_alive,
     kill_logged,
@@ -142,13 +143,16 @@ async def test_ac23_signal_during_create_waits_for_it_and_stops_the_session(tmp_
         hold(server.workdir, "new")
         await server.wait_ready()
         async with httpx.AsyncClient(timeout=None) as client:
-            request, _, signalled = await prewarm_then_signal(server, client)
+            request, record, signalled = await prewarm_then_signal(server, client)
             response = await asyncio.wait_for(request, 1.0)
             assert response.status_code == 503
             assert (server.workdir / "hold_new").exists(), "create was released too early"
             await asyncio.sleep(max(0.0, 1.5 - (time.monotonic() - signalled)))
+            assert is_alive(record["pid"]), "the create process died from the signal"
+            assert server.proc.poll() is None, "the server exited before the create finished"
             release(server.workdir, "new")
             await server.wait_exit(signalled + 6)
+        assert has_end_record(server.workdir, record["pid"]), "the create did not finish"
         assert leftover_sessions(server.workdir) == []
     finally:
         server.cleanup()

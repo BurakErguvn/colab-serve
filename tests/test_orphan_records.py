@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -80,9 +81,12 @@ async def test_sessions_of_others_are_left_alone(fake):
     owner = fake.run_owner("alive", "alive")
     fake.run_owner("dead")
     fake.run_owner("unnamed")
-    (fake.root / "known" / "unnamed").unlink()
-    for place in ("server", "known"):
-        (fake.root / place / "cserve-l4-abcdef").touch()  # looks like ours, but has no record
+    sessions_file = Path(os.environ["HOME"]) / ".config" / "colab-cli" / "sessions.json"
+    sessions = json.loads(sessions_file.read_text())
+    del sessions["unnamed"]  # `colab sessions` does this if the old API does not know the VM
+    assert "dead" in sessions
+    sessions_file.write_text(json.dumps(sessions))
+    fake.add_vm("cserve-l4-abcdef")  # looks like ours, but has no record
     backend = make_backend(fake)
     await backend.create_session("mine", "L4", False)
     try:
@@ -312,8 +316,7 @@ async def test_cancelled_stop_and_create_give_the_session_back(fake):
     with pytest.raises(asyncio.CancelledError):
         await creating
     # `colab new` may have finished just before it was killed.
-    for place in ("server", "known"):
-        (fake.root / place / "s2").touch()
+    fake.add_vm("s2")
     assert await found(backend) == ["s2"]
 
 
@@ -335,8 +338,9 @@ async def test_stop_cancelled_while_closing_the_tunnel_gives_the_session_back(fa
 async def test_no_record_remains_for_a_session_that_does_not_exist(fake):
     backend = make_backend(fake)
     await backend.create_session("s1", "L4", False)
-    (fake.root / "known" / "s1").unlink()
+    (fake.root / "server" / "s1").unlink()
     await backend.stop_session("s1")
+    assert len(fake.pids("stop")) == 1
     assert fake.records == []
 
     fake.fail("new", "quota")
@@ -401,8 +405,9 @@ async def test_unknown_output_is_an_error(fake, body):
 
 async def test_failing_command_is_an_error(fake):
     fake.fail("sessions", "no net")
-    with pytest.raises(ColabDriverError, match="no net"):
+    with pytest.raises(ColabDriverError, match="503") as caught:
         await make_backend(fake).list_sessions()
+    assert "no net" not in str(caught.value)
 
 
 async def test_unknown_runtime_is_reported_once_and_left_alone(fake, caplog):

@@ -35,7 +35,8 @@ NOISY = ("boom 404 for url: https://8080-x-a.us-west4.prod.r.colab.dev/api"
          "host='8080-x-a.us-west4.prod.r.colab.dev'")
 
 
-def assert_private(rig, caplog, error: BaseException | None = None) -> None:
+def assert_private(rig, caplog, capfd, error: BaseException | None = None) -> None:
+    assert_no_secrets("".join(capfd.readouterr()), "the output of the process")
     assert_no_secrets(log_text(caplog), "a log record")
     if error is not None:
         assert_no_secrets(chain_text(error), "an error or its cause")
@@ -47,7 +48,7 @@ def assert_private(rig, caplog, error: BaseException | None = None) -> None:
 
 # --------------------------------------------------------------------------- AC-27
 
-async def test_ac27_a_whole_session_leaks_nothing(checked_rig, caplog):
+async def test_ac27_a_whole_session_leaks_nothing(checked_rig, caplog, capfd):
     """Create, set up, connect, list and stop, with debug logging on."""
     caplog.set_level(logging.DEBUG)
     rig = checked_rig
@@ -56,10 +57,10 @@ async def test_ac27_a_whole_session_leaks_nothing(checked_rig, caplog):
     assert session_entries()["s1"]["token"].startswith("TOKEN-SECRET-")
     await asyncio.wait_for(backend.bootstrap_server("s1", rig.tier()), 30)
     handle = await asyncio.wait_for(backend.open_tunnel("s1", free_port(), 18080), 20)
-    assert_private(rig, caplog)
+    assert_private(rig, caplog, capfd)
     await asyncio.wait_for(backend.list_sessions(), WAIT)
     await asyncio.wait_for(backend.stop_session("s1", handle), WAIT)
-    assert_private(rig, caplog)
+    assert_private(rig, caplog, capfd)
 
 
 def error_answer(reason: str) -> dict:
@@ -68,10 +69,13 @@ def error_answer(reason: str) -> dict:
 
 
 def add_crash(rig) -> None:
-    """Make the fake session raise an unexpected error, so the script writes a traceback."""
+    """Make the fake session write the secrets to stderr, then fail with an error that
+    `except Exception` does not catch."""
     mutate(rig.workdir, "auth", '        if "raise" in fault:',
            '        if "crash" in fault:\n'
-           '            raise RuntimeError(fault["crash"])\n'
+           '            (D / "crashed").touch()\n'
+           '            print(fault["crash"], file=sys.stderr, flush=True)\n'
+           '            raise type("Crash", (BaseException,), {})(fault["crash"])\n'
            '        if "raise" in fault:')
 
 
@@ -104,13 +108,15 @@ CREATE_FAILURES = {
 
 
 @pytest.mark.parametrize("break_it", CREATE_FAILURES.values(), ids=CREATE_FAILURES.keys())
-async def test_ac27_a_failed_creation_leaks_nothing(rig, caplog, break_it):
+async def test_ac27_a_failed_creation_leaks_nothing(rig, caplog, capfd, break_it):
     """Refusals and uncertain outcomes do not repeat what the API or the script wrote."""
     caplog.set_level(logging.DEBUG)
     break_it(rig)
     with pytest.raises(ColabDriverError) as info:
         await rig.create(rig.backend())
-    assert_private(rig, caplog, info.value)
+    if break_it is CREATE_FAILURES["script-traceback"]:
+        assert (rig.workdir / "crashed").exists(), "the injected crash was not reached"
+    assert_private(rig, caplog, capfd, info.value)
 
 
 @pytest.mark.parametrize("op,fault", [
@@ -126,7 +132,8 @@ async def test_ac27_a_failed_creation_leaks_nothing(rig, caplog, break_it):
 ], ids=["tunnel-500", "tunnel-unreadable", "tunnel-network", "tunnel-traceback",
         "list-500", "list-unreadable", "list-wrong-shape", "list-network",
         "list-traceback"])
-async def test_ac27_a_failed_refresh_or_listing_leaks_nothing(checked_rig, caplog, op, fault):
+async def test_ac27_a_failed_refresh_or_listing_leaks_nothing(
+        checked_rig, caplog, capfd, op, fault):
     """Errors of the connection refresh and of the listing are not passed on as they are."""
     caplog.set_level(logging.DEBUG)
     rig = checked_rig
@@ -140,13 +147,15 @@ async def test_ac27_a_failed_refresh_or_listing_leaks_nothing(checked_rig, caplo
             await asyncio.wait_for(backend.open_tunnel("s1", free_port(), 18080), WAIT)
         else:
             await asyncio.wait_for(backend.list_sessions(), WAIT)
-    assert_private(rig, caplog, info.value)
+    if "crash" in fault:
+        assert (rig.workdir / "crashed").exists(), "the injected crash was not reached"
+    assert_private(rig, caplog, capfd, info.value)
 
 
 @pytest.mark.parametrize("fault", [
     {"http": 500, "body": LEAK}, {"raise": LEAK}, {"crash": LEAK},
 ], ids=["500", "network", "traceback"])
-async def test_ac27_a_failed_stop_leaks_nothing(rig, caplog, fault):
+async def test_ac27_a_failed_stop_leaks_nothing(rig, caplog, capfd, fault):
     """The warning about a failed delete holds nothing secret."""
     caplog.set_level(logging.DEBUG)
     backend = rig.backend()
@@ -155,12 +164,14 @@ async def test_ac27_a_failed_stop_leaks_nothing(rig, caplog, fault):
         add_crash(rig)
     rig.fault("delete", **fault)
     await asyncio.wait_for(backend.stop_session("s1"), WAIT)
+    if "crash" in fault:
+        assert (rig.workdir / "crashed").exists(), "the injected crash was not reached"
     assert our_records(caplog, logging.WARNING)
-    assert_private(rig, caplog)
+    assert_private(rig, caplog, capfd)
 
 
 @pytest.mark.parametrize("command", ["upload", "ssh"])
-async def test_ac27_the_output_of_the_colab_tool_is_redacted(rig, caplog, command):
+async def test_ac27_the_output_of_the_colab_tool_is_redacted(rig, caplog, capfd, command):
     """Proxy tokens and machine host names are hidden; the rest of the message stays."""
     caplog.set_level(logging.DEBUG)
     backend = rig.backend()
@@ -169,11 +180,11 @@ async def test_ac27_the_output_of_the_colab_tool_is_redacted(rig, caplog, comman
     with pytest.raises(ColabDriverError) as info:
         await asyncio.wait_for(backend.bootstrap_server("s1", rig.tier()), 30)
     assert "boom 404" in str(info.value)
-    assert_private(rig, caplog, info.value)
+    assert_private(rig, caplog, capfd, info.value)
 
 
 async def test_ac27_the_output_of_a_failing_tunnel_is_redacted(
-        rig, monkeypatch, tmp_path, caplog):
+        rig, monkeypatch, tmp_path, caplog, capfd):
     """What the tunnel process prints is redacted before it reaches a log or an error."""
     caplog.set_level(logging.DEBUG)
     bindir = tmp_path / "noisy-ssh"
@@ -186,4 +197,5 @@ async def test_ac27_the_output_of_a_failing_tunnel_is_redacted(
     await rig.create(backend)
     with pytest.raises(ColabDriverError) as info:
         await asyncio.wait_for(backend.open_tunnel("s1", free_port(), 18080), 45)
-    assert_private(rig, caplog, info.value)
+    assert "boom 404" in str(info.value), "the rest of the output was dropped"
+    assert_private(rig, caplog, capfd, info.value)

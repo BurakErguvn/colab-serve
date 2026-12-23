@@ -377,10 +377,12 @@ async def test_service_stopped_while_allocating(fake, service, allocation_finish
         assert response.status_code == 503
         if allocation_finishes:
             await asyncio.sleep(1.5)
+            assert is_alive(pid) and s.process.poll() is None
             fake.let_go("new")
         await s.exited_within(began, 6)
     assert not is_alive(pid)
     if allocation_finishes:
+        assert fake.pids("new", "end") == [pid]
         assert fake.leaked == []
     else:
         (name,) = fake.leaked

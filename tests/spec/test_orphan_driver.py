@@ -27,6 +27,7 @@ from colab_serve.colab_driver import (
     QuotaUnavailableError,
 )
 from colab_serve.config import Settings
+from tests.spec.api_support import forget_session
 from tests.spec.fake_scripts import (
     free_port,
     hold,
@@ -159,7 +160,7 @@ async def test_ac20_only_our_own_dead_sessions_are_returned(rig):
     (rig.workdir / "server" / "cserve-l4-abcdef").touch()
     (rig.workdir / "known" / "cserve-l4-abcdef").touch()
     rig.owner("lost1")
-    (rig.workdir / "known" / "lost1").unlink()
+    forget_session("lost1")
     backend = rig.backend()
     await create(backend, "mine")
 
@@ -287,11 +288,12 @@ async def test_ac22_a_cancelled_stop_keeps_the_record(rig):
 
 
 async def test_ac22_a_session_the_cli_does_not_know_loses_its_record(rig):
-    """A "not found" answer from `colab stop` removes the record."""
+    """A stop of a machine that no longer exists removes the record."""
     backend = rig.backend()
     await create(backend, "s2")
     assert rig.files()
-    (rig.workdir / "known" / "s2").unlink()
+    (rig.workdir / "server" / "s2").unlink()
+    forget_session("s2")
     await stop(backend, "s2")
     assert rig.files() == []
 

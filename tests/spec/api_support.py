@@ -82,6 +82,14 @@ def session_entries(path: Path | None = None) -> dict:
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def forget_session(name: str) -> None:
+    """Remove one session from the tool's session file; it must have been there."""
+    entries = session_entries()
+    assert name in entries, f"{name!r} is not in the session file"
+    del entries[name]
+    session_file().write_text(json.dumps(entries))
+
+
 def fake_package(workdir: Path) -> Path:
     (package,) = (workdir / "venv" / "lib").glob("python3*/site-packages/colab_cli")
     return package
