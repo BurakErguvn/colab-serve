@@ -19,6 +19,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from tests.spec.api_fakes import PROJECT
 from tests.spec.fake_scripts import (
     free_port,
     hold,
@@ -57,6 +58,7 @@ class ServerProcess:
             "HOME": str(home),
             "PYTHONUNBUFFERED": "1",
             "COLAB_SERVE_COLAB_BINARY": str(colab),
+            "COLAB_SERVE_GOOGLE_CLOUD_PROJECT": PROJECT,
             "COLAB_SERVE_SSH_IDENTITY_PATH": str(tmp_path / "missing-identity"),
             "COLAB_SERVE_LOCAL_TUNNEL_PORT": str(tunnel_port),
             "COLAB_SERVE_GRACEFUL_SHUTDOWN_SECONDS": str(graceful),

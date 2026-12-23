@@ -9,16 +9,23 @@ import logging
 import shutil
 import socket
 import sys
+from pathlib import Path
 from typing import Callable, Sequence
 
 import httpx
 import uvicorn
+from pydantic_settings import DotEnvSettingsSource, EnvSettingsSource
 from uvicorn.config import STARTUP_FAILURE
 
 from colab_serve import __version__
 from colab_serve.catalog import MODEL_PRESETS
-from colab_serve.colab_driver import ColabCLIBackend
-from colab_serve.config import Settings
+from colab_serve.colab_driver import (
+    PROJECT_REQUIRED,
+    PROJECT_VARIABLE,
+    ColabCLIBackend,
+    ColabDriverError,
+)
+from colab_serve.config import Settings, clean_project_id
 from colab_serve.server import create_app
 from colab_serve.service import (
     install_service,
@@ -122,12 +129,18 @@ def _cmd_check(settings: Settings) -> int:
         )
         return 1
 
+    failed = False
+
+    def _fail(message: str) -> None:
+        nonlocal failed
+        failed = True
+        print(f"[FAIL] {message}")
+
     ssh_path = shutil.which("ssh")
     if ssh_path:
         print(f"[OK] ssh client found: {ssh_path}")
     else:
-        print("[FAIL] 'ssh' not found in PATH.")
-        return 1
+        _fail("'ssh' not found in PATH.")
 
     key_path = settings.expanded_ssh_identity
     pub_path = key_path.with_suffix(key_path.suffix + ".pub")
@@ -138,7 +151,20 @@ def _cmd_check(settings: Settings) -> int:
 
     backend = ColabCLIBackend(settings)
 
-    async def _run_checks() -> int:
+    api_usable = settings.google_cloud_project is not None
+    if api_usable:
+        print("[OK] Google Cloud project is set")
+    else:
+        _fail(PROJECT_REQUIRED)
+
+    async def _run_checks() -> None:
+        nonlocal api_usable
+        try:
+            await backend.check_bridge()
+        except ColabDriverError as exc:
+            _fail(str(exc))
+            api_usable = False
+
         auth = await backend.check_auth()
         if auth.authenticated:
             who = f" ({auth.email})" if auth.email else ""
@@ -146,7 +172,14 @@ def _cmd_check(settings: Settings) -> int:
         else:
             print("[WARN] colab CLI is NOT authenticated yet.")
             print("       Run `colab whoami` once in your terminal to complete Google OAuth login.")
-            return 0
+            return
+
+        if api_usable:
+            try:
+                await backend.list_runtimes()
+                print("[OK] Colab API works with this account and project")
+            except ColabDriverError as exc:
+                _fail(str(exc))
 
         usage = await backend.get_usage()
         if usage.balance_cu is not None or usage.burn_rate_cu_per_hour is not None:
@@ -156,9 +189,9 @@ def _cmd_check(settings: Settings) -> int:
             )
         elif usage.raw_output:
             print(f"[INFO] colab usage output:\n{usage.raw_output}")
-        return 0
 
-    return asyncio.run(_run_checks())
+    asyncio.run(_run_checks())
+    return 1 if failed else 0
 
 
 class _DrainingServer(uvicorn.Server):
@@ -239,12 +272,22 @@ def _cmd_stop(args: argparse.Namespace, settings: Settings) -> int:
     if args.force_colab:
         backend = ColabCLIBackend(settings)
 
-        async def _force_stop() -> None:
+        async def _force_stop() -> bool:
+            """Return False if a VM that colab-serve started may still be running."""
+            complete = True
+            if settings.google_cloud_project is None:
+                print(f"Not looking for VMs that colab-serve started: {PROJECT_REQUIRED}")
+            else:
+                try:
+                    complete = await backend.stop_recorded_sessions()
+                except ColabDriverError as exc:
+                    print(exc, file=sys.stderr)
+                    complete = False
             code, out, err = await backend._run_colab(["stop", "--all"], timeout=30.0)
             print((out or err).strip() or f"colab stop --all exited with {code}")
+            return complete
 
-        asyncio.run(_force_stop())
-        return 0
+        return 0 if asyncio.run(_force_stop()) else 1
 
     return 0 if stopped_via_api else 1
 
@@ -274,20 +317,42 @@ def _collect_serve_args(args: argparse.Namespace) -> list[str]:
     return forwarded
 
 
+def _service_project(env_file: Path | None) -> tuple[str | None, str | None]:
+    """Return the project to write to the service definition, and the one the service will use.
+
+    The service does not see the environment of this command. It reads the `.env` file of the
+    working directory by itself, so a project that is only there is not written.
+    """
+
+    def read(path: Path) -> str | None:
+        return DotEnvSettingsSource(Settings, env_file=path)().get("google_cloud_project")
+
+    own = clean_project_id(EnvSettingsSource(Settings)().get("google_cloud_project"))
+    local = read(Path(".env"))
+    given = read(env_file) if env_file is not None else local
+    if sys.platform == "darwin":  # launchd cannot read a file
+        written = (clean_project_id(given) if env_file is not None else None) or own
+        return written, written or clean_project_id(local)
+    # In a systemd unit, the file wins over the variables that are written there.
+    return own, clean_project_id(given if given is not None else own or local)
+
+
 def _cmd_service(args: argparse.Namespace, settings: Settings) -> int:
     action = args.service_action
     if action == "install":
-        from pathlib import Path
-
         serve_args = _collect_serve_args(args)
         env_file = Path(args.env_file) if args.env_file else None
+        written, used = _service_project(env_file)
         path = install_service(
             serve_args,
             colab_binary=settings.colab_binary,
             env_file=env_file,
+            environment={PROJECT_VARIABLE: written} if written else None,
         )
         print(f"[OK] Installed and started background service: {path}")
         print("     Zero Colab credits are used while idle; GPUs only start on incoming requests.")
+        if used is None:
+            print(f"[WARN] {PROJECT_REQUIRED}")
         return 0
 
     if action == "uninstall":
@@ -393,7 +458,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_model_flags(plan_p)
 
-    sub.add_parser("check", help="Check colab CLI, SSH key, auth status, and compute-unit balance")
+    sub.add_parser("check", help="Check colab CLI, SSH key, auth status, Colab API, and compute-unit balance")
     sub.add_parser(
         "status", help="Show active Colab runtime and usage history from the running proxy"
     )
@@ -402,8 +467,8 @@ def build_parser() -> argparse.ArgumentParser:
     stop_p.add_argument(
         "--force-colab",
         action="store_true",
-        help="Also run `colab stop --all`, which stops every named Colab session of this computer, "
-        "including ones you opened by hand",
+        help="Also stop every VM that colab-serve started from this computer, and run "
+        "`colab stop --all`, which stops the sessions you opened with `colab` by hand",
     )
 
     svc_p = sub.add_parser(
@@ -432,7 +497,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--env-file",
         type=str,
         default=None,
-        help="Optional .env file path for systemd EnvironmentFile",
+        help="Optional .env file path for systemd EnvironmentFile (on macOS, only the Google Cloud "
+        "project is taken from it)",
     )
 
     svc_sub.add_parser("uninstall", help="Stop, disable, and remove the background service")

@@ -67,43 +67,6 @@ class OrphanBackend(LedgerBackend):
         await super().stop_session(session_name, tunnel)
 
 
-# Prints what google-colab-cli 0.8.1 prints. A session that is in `server` but not in `known` has
-# no name on this computer.
-FAKE_COLAB = """#!{py}
-import json, os, sys, time
-from pathlib import Path
-D = Path({d!r})
-a = sys.argv[1:]
-cmd = next(x for x in a if x in ("new", "stop", "usage", "upload", "ssh", "sessions"))
-name = a[a.index("-s") + 1] if "-s" in a else ""
-with open(D / "calls.jsonl", "a") as f:
-    f.write(json.dumps(dict(event="start", cmd=cmd, pid=os.getpid())) + "\\n")
-while (D / ("hold_" + cmd)).exists():
-    time.sleep(0.01)
-if (D / ("fail_" + cmd)).exists():
-    sys.exit((D / ("fail_" + cmd)).read_text())
-if cmd == "new":
-    (D / "server" / name).touch()
-    (D / "known" / name).touch()
-if cmd == "sessions":
-    if (D / "sessions_output").exists():
-        print((D / "sessions_output").read_text())
-        sys.exit(0)
-    names = sorted(os.listdir(D / "server"))
-    if not names:
-        print("[colab] No active sessions found on server.")
-    for n in names:
-        shown = n if (D / "known" / n).exists() else "?"
-        print(f"[{{shown}}] gpu-l4-s-{{n}} | Hardware: L4 | Shape: Standard | Variant: GPU")
-if cmd == "stop":
-    if not (D / "known" / name).exists():
-        sys.exit(f"[colab] Session '{{name}}' not found.")
-    (D / "known" / name).unlink()
-    (D / "server" / name).unlink()
-if cmd == "ssh":
-    print("BOOTSTRAP_OK:" + json.dumps(dict(gpu_name="Fake L4", parallel_slots=3)))
-"""
-
 # A colab-serve process that dies without any cleanup, or lives until the test kills it.
 OWNER = """
 import asyncio, json, os, signal, sys
@@ -127,7 +90,6 @@ asyncio.run(main())
 class OrphanCommands(FakeCommands):
     def __init__(self, root: Path) -> None:
         super().__init__(root)
-        self.colab.write_text(FAKE_COLAB.format(py=sys.executable, d=str(root)))
         self.state = root / "state"
         self.options: dict[str, Any] = dict(
             preset="devstral-small",

@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import AfterValidator, BaseModel, Field, PrivateAttr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from colab_serve.catalog import ModelProfile, resolve_model_profile
 
 ReasoningEffort = Literal["off", "low", "medium", "high", "xhigh"]
+
+
+def clean_project_id(value: str | None) -> str | None:
+    """Return a Google Cloud project ID without surrounding spaces, or None if it cannot be one."""
+    value = (value or "").strip()
+    return value if re.fullmatch(r"[a-z0-9.:-]+", value) else None
 
 
 class GPUTierConfig(BaseModel):
@@ -66,6 +73,10 @@ class Settings(BaseSettings):
     # active (0: only when the service starts), and where the records of our sessions are kept.
     orphan_check_seconds: float = Field(default=300.0, ge=0, allow_inf_nan=False)
     state_dir: str = "~/.local/state/colab-serve"
+
+    # Project whose Colab API quota is used; without it no GPU is requested. GOOGLE_CLOUD_PROJECT is
+    # not read, so that a project meant for something else is never used unnoticed.
+    google_cloud_project: Annotated[str | None, AfterValidator(clean_project_id)] = None
 
     colab_binary: str = "colab"
     colab_auth: Literal["oauth2", "adc"] = "oauth2"

@@ -1,13 +1,14 @@
-"""Fake `colab` and `ssh` executables plus process helpers for shutdown tests.
+"""Fake `colab` installation and `ssh` executable plus process helpers for shutdown tests.
 
 This module deliberately does not import `colab_serve`, so the scripts and
 helpers can be exercised on their own.
 
-Both scripts share one working directory:
+The `colab` installation, with the fake Colab API behind it, comes from
+`api_fakes`. Everything shares one working directory:
 
-* `server/<name>`: sessions that exist on the (fake) Colab server.
-* `known/<name>`: sessions whose name the CLI has stored locally.
-* `hold_<command>`: while present, that command blocks.
+* `server/<name>`: machines that exist on the (fake) Colab API.
+* `known/<name>`: names of the machines that the fake API has created.
+* `hold_<command>`: while present, that command or API request blocks.
 * `calls.jsonl`: one JSON line per start/end event, including the pid.
 * `stream_stop`: ends the streaming reply of the fake model server.
 
@@ -26,40 +27,10 @@ import sys
 import time
 from pathlib import Path
 
+from tests.spec.api_fakes import render_api
+
 # The templates are raw strings on purpose: they contain "\n" escapes that must
 # reach the generated script unchanged.
-
-COLAB_TEMPLATE = r'''#!{py}
-import json, os, sys, time
-from pathlib import Path
-D = Path({d!r})
-a = sys.argv[1:]
-cmd = next(x for x in a if x in ("new", "stop", "usage", "upload", "ssh", "sessions", "whoami"))
-name = a[a.index("-s") + 1] if "-s" in a else ""
-def log(event):
-    with open(D / "calls.jsonl", "a") as f:
-        f.write(json.dumps(dict(event=event, cmd=cmd, pid=os.getpid(), argv=a)) + "\n")
-if cmd == "new":
-    (D / "server" / name).touch()
-log("start")
-while (D / ("hold_" + cmd)).exists():
-    time.sleep(0.01)
-if cmd == "new":
-    (D / "known" / name).touch()
-    print("[colab] Session READY.")
-if cmd == "stop":
-    if not (D / "known" / name).exists():
-        print("[colab] Session not found.", file=sys.stderr)
-        log("end")
-        sys.exit(1)
-    (D / "known" / name).unlink()
-    (D / "server" / name).unlink()
-if cmd == "ssh":
-    print("BOOTSTRAP_OK:{{}}")
-if cmd == "usage":
-    print("Balance: 100.0")
-log("end")
-'''
 
 SSH_TEMPLATE = r'''#!{py}
 import json, os, sys, time
@@ -110,12 +81,8 @@ def _write_executable(path: Path, text: str) -> Path:
 
 
 def render_colab(workdir: Path) -> Path:
-    """Create the shared work directory and the fake `colab` script inside it."""
-    workdir.mkdir(parents=True, exist_ok=True)
-    (workdir / "server").mkdir(exist_ok=True)
-    (workdir / "known").mkdir(exist_ok=True)
-    return _write_executable(
-        workdir / "colab", COLAB_TEMPLATE.format(py=sys.executable, d=str(workdir)))
+    """Create the shared work directory and the fake `colab` installation inside it."""
+    return render_api(workdir)
 
 
 def render_ssh(workdir: Path, bindir: Path) -> Path:

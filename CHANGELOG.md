@@ -8,10 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `COLAB_SERVE_GOOGLE_CLOUD_PROJECT`, the Google Cloud project used for the Colab API. `colab-serve check` tests it without starting a GPU, and `colab-serve service install` passes it on to the service.
 - **Streaming clients get a keepalive comment (`: keepalive`) after every 10 seconds of silence** ([#1](https://github.com/BurakErguvn/colab-serve/issues/1)), while a GPU starts, while the model reads a long prompt, and between tokens. SSE clients ignore it. Change the interval with `COLAB_SERVE_SSE_KEEPALIVE_SECONDS`; `0` turns it off.
 - `COLAB_SERVE_ORPHAN_CHECK_SECONDS` (default 300) and `COLAB_SERVE_STATE_DIR` (default `~/.local/state/colab-serve`), used to find Colab sessions left behind by a crash.
 
 ### Changed
+- **Breaking: a Google Cloud project is now required** ([#22](https://github.com/BurakErguvn/colab-serve/issues/22)). colab-serve creates, lists and deletes GPU sessions through the official Colab API instead of `colab new`, because the older endpoint behind `colab new` refused GPUs that the official API handed out, and Google is going to turn it down. Set up the project once as described in the README; without it, requests get a `503` that explains what is missing. Sign-in and SSH still use the installed `colab` CLI. Run `colab-serve stop` before you upgrade.
+- When Colab refuses a GPU, the error now contains the reason given by the API, for example `NO_RUNTIMES`.
+- `colab-serve stop --force-colab` first stops the sessions that colab-serve recorded, then runs `colab stop --all` as before.
 - **Errors that occur after the first keepalive comment arrive inside the stream**, as `data: {"error": {"message": "503 ...", "code": 503, ...}}`, because the response has already started with status 200. This is the usual case when Colab has no GPU. The OpenAI libraries raise `APIError` for it while the stream is read and do not retry by themselves. Errors in the first 10 seconds and requests without `stream` still get a normal HTTP status.
 - **Python 3.15 is now the minimum version.** Development, CI and the local service use Python 3.15. The bootstrap script that runs on the Colab VM still uses the Python provided by Colab.
 - **Stopping the service lets running responses finish** for up to 30 seconds (`COLAB_SERVE_GRACEFUL_SHUTDOWN_SECONDS`). Requests still waiting for a GPU get a `503` right away. The whole shutdown takes at most about 40 seconds (`COLAB_SERVE_SHUTDOWN_TIMEOUT_SECONDS`).
@@ -26,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A Colab session that survives a crash is no longer forgotten** ([#5](https://github.com/BurakErguvn/colab-serve/issues/5)). After a restart, colab-serve reconnects to it, or stops it if it does not match the current settings. Sessions it did not create are never touched. A failed `colab stop` is retried every five minutes while no GPU is active.
 - The SSH tunnel uses another local port if the configured one is in use.
 - **A large fixed `max_tokens` no longer makes the server stop a working GPU to look for a bigger one** ([#4](https://github.com/BurakErguvn/colab-serve/issues/4)). A long prompt now stops the running GPU only if a higher tier has a larger context per request.
-- **Colab sessions are no longer left running when the server stops during startup, promotion or idle teardown** ([#12](https://github.com/BurakErguvn/colab-serve/issues/12)). If Colab has not answered an allocation request when the shutdown time runs out, the server logs an error that names the session; check `colab sessions` in that case.
+- **Colab sessions are no longer left running when the server stops during startup, promotion or idle teardown** ([#12](https://github.com/BurakErguvn/colab-serve/issues/12)). If Colab has not answered an allocation request when the shutdown time runs out, the server logs an error that names the session; run `colab-serve stop --force-colab` in that case.
 - Stopping the `systemd` service no longer cuts the SSH tunnel under a running response.
 - Cancelling a `/admin/prewarm` request no longer leaves the server stuck in the `starting` state.
 - A failing `colab stop` or `colab usage` call no longer leaves the server stuck in the `stopping` state.

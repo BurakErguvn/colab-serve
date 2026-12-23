@@ -163,7 +163,7 @@ async def test_ac20_only_our_own_dead_sessions_are_returned(rig):
     backend = rig.backend()
     await create(backend, "mine")
 
-    assert await names(backend) == ["dead1"]
+    assert sorted(await names(backend)) == ["dead1", "lost1"]
     assert await names(rig.backend()) == []
     end_process(alive)
     assert await names(backend) == ["alive1"]
@@ -307,60 +307,11 @@ async def test_ac22_a_failed_colab_new_leaves_no_record(rig):
 
 # --------------------------------------------------------------------------- AC-23
 
-PRUNED = "[colab] Pruned 1 stale local session(s).\n"
-
-
-async def test_ac23_the_real_listing_format_is_read(rig):
-    """Session lines are parsed and notice lines around them are skipped."""
-    rig.owner("s1")
-    backend = rig.backend()
-    (rig.workdir / "sessions_output").write_text(
-        "\n[colab] Notice: hi\n" + PRUNED
-        + "[s1] gpu-a100-s-kkb | Hardware: A100 | Shape: High-RAM | Variant: GPU\n")
-    assert await names(backend) == ["s1"]
-
-
-async def test_ac23_an_empty_server_gives_an_empty_list(rig):
-    """The "no active sessions" message is a valid empty answer."""
-    (rig.workdir / "sessions_output").write_text(
-        PRUNED + "[colab] No active sessions found on server.\n")
-    assert await listed(rig.backend()) == []
-
-
-@pytest.mark.parametrize("output", ["", "s1 gpu RUNNING\n"], ids=["empty", "unknown_format"])
-async def test_ac23_unreadable_output_is_an_error(rig, output):
-    """Output that cannot be understood is not treated as "no sessions"."""
-    (rig.workdir / "sessions_output").write_text(output)
-    with pytest.raises(ColabDriverError):
-        await listed(rig.backend())
-
-
 async def test_ac23_a_failing_listing_command_is_an_error(rig):
-    """A `colab sessions` that exits with an error raises."""
+    """A listing that the API answers with an error raises."""
     (rig.workdir / "fail_sessions").write_text("boom")
     with pytest.raises(ColabDriverError):
         await listed(rig.backend())
-
-
-# --------------------------------------------------------------------------- AC-24
-
-async def test_ac24_an_unnamed_gpu_session_is_reported_once_and_not_stopped(rig, caplog):
-    """The user is told once how to stop an unnamed GPU session; CPU ones are ignored."""
-    caplog.set_level(logging.DEBUG)
-    (rig.workdir / "sessions_output").write_text(
-        "[?] gpu-x1 | Hardware: A100 | Shape: Standard | Variant: GPU\n"
-        "[?] m-cpu1 | Hardware: CPU | Shape: Standard | Variant: DEFAULT\n")
-    backend = rig.backend()
-    assert await listed(backend) == []
-    assert await listed(backend) == []
-    messages = [r for r in caplog.records
-                if r.name.split(".")[0] == "colab_serve" and r.levelno >= logging.INFO]
-    about_gpu = [r for r in messages if "gpu-x1" in r.getMessage()]
-    assert len(about_gpu) == 1, [r.getMessage() for r in about_gpu]
-    assert about_gpu[0].levelno == logging.INFO
-    assert "colab stop -s gpu-x1" in about_gpu[0].getMessage()
-    assert not [r for r in messages if "m-cpu1" in r.getMessage()]
-    assert rig.stops() == []
 
 
 # --------------------------------------------------------------------------- AC-25
@@ -429,6 +380,8 @@ async def test_ac26_a_busy_local_port_is_not_used(rig, monkeypatch):
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
+    for name in ("s1", "s2"):
+        (rig.workdir / "server" / name).touch()
     try:
         busy = server.server_address[1]
         assert await open_and_check(rig, "s1", busy, record=0) != busy

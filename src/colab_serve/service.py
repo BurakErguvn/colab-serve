@@ -68,8 +68,10 @@ def render_systemd_unit(
     working_dir: Path,
     env_path: str,
     env_file: Path | None = None,
+    environment: dict[str, str] | None = None,
 ) -> str:
     """Render a Linux `systemd --user` unit file for colab-serve."""
+    env_lines = "".join(f'Environment="{k}={v}"\n' for k, v in (environment or {}).items())
     exec_start = " ".join(shlex.quote(part) for part in argv)
     env_file_line = f"EnvironmentFile=-{env_file}\n" if env_file is not None else ""
     return (
@@ -81,6 +83,7 @@ def render_systemd_unit(
         "Type=simple\n"
         f"WorkingDirectory={working_dir}\n"
         f'Environment="PATH={env_path}"\n'
+        f"{env_lines}"
         f"{env_file_line}"
         f"ExecStart={exec_start}\n"
         "Restart=on-failure\n"
@@ -97,6 +100,7 @@ def render_launchd_plist(
     working_dir: Path,
     env_path: str,
     log_path: Path,
+    environment: dict[str, str] | None = None,
 ) -> bytes:
     """Render a macOS `launchd` LaunchAgent XML plist for colab-serve."""
     payload = {
@@ -106,7 +110,7 @@ def render_launchd_plist(
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},
         "ExitTimeOut": 45,
-        "EnvironmentVariables": {"PATH": env_path},
+        "EnvironmentVariables": {"PATH": env_path, **(environment or {})},
         "StandardOutPath": str(log_path),
         "StandardErrorPath": str(log_path),
     }
@@ -123,8 +127,12 @@ def install_service(
     colab_binary: str = "colab",
     working_dir: Path | None = None,
     env_file: Path | None = None,
+    environment: dict[str, str] | None = None,
 ) -> Path:
-    """Install and start colab-serve as a user background service."""
+    """Install and start colab-serve as a user background service.
+
+    `environment` holds variables that the service cannot get from anywhere else.
+    """
     cwd = (working_dir or Path.cwd()).resolve()
     argv = build_serve_argv(sys.executable, serve_args)
     env_path = build_service_path(colab_binary)
@@ -133,7 +141,7 @@ def install_service(
         unit_file = systemd_unit_path()
         unit_file.parent.mkdir(parents=True, exist_ok=True)
         resolved_env = env_file.resolve() if env_file else (cwd / ".env" if (cwd / ".env").exists() else None)
-        unit_text = render_systemd_unit(argv, cwd, env_path, env_file=resolved_env)
+        unit_text = render_systemd_unit(argv, cwd, env_path, resolved_env, environment)
         unit_file.write_text(unit_text, encoding="utf-8")
 
         _run(["systemctl", "--user", "daemon-reload"])
@@ -145,7 +153,7 @@ def install_service(
         log_file = launchd_log_path()
         plist_file.parent.mkdir(parents=True, exist_ok=True)
         log_file.parent.mkdir(parents=True, exist_ok=True)
-        plist_bytes = render_launchd_plist(argv, cwd, env_path, log_file)
+        plist_bytes = render_launchd_plist(argv, cwd, env_path, log_file, environment)
         plist_file.write_bytes(plist_bytes)
 
         domain = f"gui/{os.getuid()}"

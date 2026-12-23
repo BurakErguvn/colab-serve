@@ -20,6 +20,7 @@ from colab_serve.colab_driver import (
     UsageSnapshot,
 )
 from colab_serve.config import GPUTierConfig, Settings
+from tests.api_fakes import render_api
 
 
 def make_settings(**overrides: Any) -> Settings:
@@ -135,35 +136,6 @@ class RecordingTunnel(TunnelHandle):
         self.closed = True
 
 
-FAKE_COLAB = """#!{py}
-import json, os, sys, time
-from pathlib import Path
-D = Path({d!r})
-a = sys.argv[1:]
-cmd = next(x for x in a if x in ("new", "stop", "usage", "upload", "ssh"))
-name = a[a.index("-s") + 1] if "-s" in a else ""
-def log(event):
-    with open(D / "calls.jsonl", "a") as f:
-        f.write(json.dumps(dict(event=event, cmd=cmd, pid=os.getpid())) + "\\n")
-if cmd == "new":
-    (D / "server" / name).touch()
-log("start")
-while (D / ("hold_" + cmd)).exists():
-    time.sleep(0.01)
-if cmd == "new":
-    (D / "known" / name).touch()
-if cmd == "stop":
-    if not (D / "known" / name).exists():
-        print("[colab] Session not found.", file=sys.stderr)
-        sys.exit(1)
-    (D / "known" / name).unlink()
-    (D / "server" / name).unlink()
-if cmd == "ssh":
-    print("BOOTSTRAP_OK:{{}}")
-if cmd == "usage":
-    print("Balance: 100.0")
-"""
-
 FAKE_SSH = """#!{py}
 import json, os, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -206,16 +178,19 @@ class FakeCommands:
 
     def __init__(self, root: Path) -> None:
         self.root = root
-        for name in ("server", "known", "bin", "cwd"):
+        for name in ("bin", "cwd"):
             (root / name).mkdir()
-        self.colab = root / "colab"
+        self.colab = render_api(root)
         self.ssh_dir = root / "bin"
-        for path, source in ((self.colab, FAKE_COLAB), (self.ssh_dir / "ssh", FAKE_SSH)):
-            path.write_text(source.format(py=sys.executable, d=str(root)))
-            path.chmod(0o755)
+        ssh = self.ssh_dir / "ssh"
+        ssh.write_text(FAKE_SSH.format(py=sys.executable, d=str(root)))
+        ssh.chmod(0o755)
 
     def hold(self, cmd: str) -> None:
         (self.root / f"hold_{cmd}").touch()
+
+    def add_vm(self, name: str) -> None:
+        (self.root / "server" / name).touch()
 
     def let_go(self, cmd: str) -> None:
         (self.root / f"hold_{cmd}").unlink()
@@ -231,7 +206,8 @@ class FakeCommands:
         # The last line may still be being written.
         lines = calls.read_text().split("\n")[:-1]
         entries = [json.loads(line) for line in lines]
-        return [e["pid"] for e in entries if cmd is None or e["cmd"] == cmd]
+        starts = (e for e in entries if e["event"] == "start")
+        return [e["pid"] for e in starts if cmd is None or e["cmd"] == cmd]
 
     async def started(self, cmd: str) -> int:
         deadline = time.monotonic() + 10

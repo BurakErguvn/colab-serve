@@ -10,8 +10,11 @@ flowchart TB
         api["Local API<br/>server.py"]
         scheduler["Scheduler<br/>scheduler.py"]
         driver["Colab driver<br/>colab_driver.py"]
+        bridge["Colab API bridge<br/>colab_api_bridge.py"]
         tunnel["SSH tunnel<br/>ssh process"]
     end
+
+    colabapi["Colab API<br/>colaboratory.googleapis.com"]
 
     subgraph vm["Colab GPU VM"]
         bootstrap["Bootstrap script<br/>remote_bootstrap.py"]
@@ -21,18 +24,21 @@ flowchart TB
     client -->|"1. OpenAI request"| api
     api -->|"2. acquire a GPU"| scheduler
     scheduler -->|"3. start or stop a session"| driver
-    driver -->|"4. colab CLI: create the VM, run the script"| bootstrap
-    bootstrap -->|"5. install and start"| llama
-    driver -->|"6. open"| tunnel
-    api -->|"7. forward the request"| tunnel
-    tunnel -->|"8. local port to VM port"| llama
+    driver -->|"4. create, list or delete a VM"| bridge
+    bridge -->|"5. HTTPS"| colabapi
+    driver -->|"6. colab CLI: upload and run the script"| bootstrap
+    bootstrap -->|"7. install and start"| llama
+    driver -->|"8. open"| tunnel
+    api -->|"9. forward the request"| tunnel
+    tunnel -->|"10. local port to VM port"| llama
 ```
 
-Steps 3 to 6 happen only when no suitable GPU is running. Otherwise the request goes from step 2 straight to step 7. After a crash, a session that is still running is adopted instead: only step 6 is needed. The answer returns through the tunnel and the local API to the client, as a stream if the client asked for one.
+Steps 3 to 8 happen only when no suitable GPU is running. Otherwise the request goes from step 2 straight to step 9. After a crash, a session that is still running is adopted instead: the bridge finds it and fetches a fresh connection token, then only step 8 is needed. The answer returns through the tunnel and the local API to the client, as a stream if the client asked for one.
 
 - **Local API** accepts OpenAI-style requests, estimates how much context each one needs, and asks the scheduler for a GPU. It holds a lease on that GPU until the answer is complete or the client leaves. When the client leaves, it also closes the connection to `llama-server`, which then stops working on the request. If a streaming client would otherwise receive nothing for 10 seconds, it gets a keepalive comment, which SSE parsers skip. The first comment commits the response to status 200, so a later failure, such as no GPU being available, arrives as an error event inside the stream.
 - **Scheduler** decides when to start, replace and stop a GPU, and which one. It never talks to Colab directly. Its states are in [runtime-states.md](runtime-states.md).
-- **Colab driver** turns those decisions into `colab` and `ssh` commands. It keeps a small record of every session it creates in `~/.local/state/colab-serve`, locked while the process runs. After a crash, the record shows which sessions belong to colab-serve and can be adopted or stopped. Other Colab sessions are never touched.
+- **Colab driver** turns those decisions into calls of the bridge, the `colab` CLI and `ssh`. It keeps a small record of every session it creates in `~/.local/state/colab-serve`, locked while the process runs. After a crash, the record shows which sessions belong to colab-serve and can be adopted or stopped. Other Colab sessions are never touched.
+- **Colab API bridge** creates, lists and deletes VMs through the official [Colab API](https://developers.google.com/colab/api/reference/rest). It is a separate script that runs with the Python of the installed `colab` CLI, so that it can use the sign-in of that CLI. It writes the address and the one-hour token of a VM into the CLI's own session file, where `colab upload` and `colab ssh` read them; it does so again before every new tunnel. The bridge can be removed once the CLI uses the official API itself.
 - **SSH tunnel** makes `llama-server` on the VM reachable at a port on your computer. That port accepts connections only from your own computer.
 - **Bootstrap script** is stored as text inside `remote_bootstrap.py` and runs on the VM. It downloads `llama-server` from GitHub and the model from Hugging Face.
 
@@ -46,6 +52,7 @@ Steps 3 to 6 happen only when no suitable GPU is running. Otherwise the request 
 | `models.py` | Adapts request bodies for `llama-server` and estimates the context they need |
 | `scheduler.py` | Scheduler |
 | `colab_driver.py` | Colab driver and SSH tunnel |
+| `colab_api_bridge.py` | Colab API bridge; runs in the Python environment of the `colab` CLI |
 | `session_records.py` | Records of the sessions created on this computer, and their locks |
 | `remote_bootstrap.py` | Script that runs on the VM |
 | `config.py` | Settings from the environment and `.env` |

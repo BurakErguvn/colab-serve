@@ -1,16 +1,12 @@
-"""Fake `colab` executable and the stand-in for a service process that dies.
+"""The fake `colab` installation and the stand-in for a service process that dies.
 
 This module does not import `colab_serve` itself (only the `OWNER` subprocess
-does), so the fake script can be exercised on its own. The working directory has
-the same layout as the one in `fake_scripts`:
+does). The installation and its working directory come from `api_fakes`:
 
-* `server/<name>`: sessions that exist on the (fake) Colab server.
-* `known/<name>`: sessions whose name the CLI has stored locally. A session in
-  `server/` but not in `known/` is listed as `[?]`.
-* `hold_<command>`: while present, that command blocks.
-* `fail_<command>`: while present, that command prints it to stderr and exits 1.
-* `sessions_output`: while present, `sessions` prints exactly this text.
-* `calls.jsonl`: one JSON line per started command, including the pid.
+* `server/<name>`: machines that exist on the (fake) Colab API.
+* `hold_<command>`: while present, that command or API request blocks.
+* `fail_<command>`: while present, that command or API request fails with its text.
+* `calls.jsonl`: one JSON line per started command or API request, including the pid.
 """
 
 from __future__ import annotations
@@ -23,52 +19,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests.spec.api_fakes import render_api
 from tests.spec.fake_scripts import kill_logged
-
-# A raw string on purpose: the "\n" escapes must reach the script unchanged.
-COLAB_TEMPLATE = r'''#!{py}
-import json, os, sys, time
-from pathlib import Path
-D = Path({d!r})
-a = sys.argv[1:]
-cmd = next(x for x in a if x in ("new", "stop", "usage", "upload", "ssh", "sessions", "whoami"))
-name = a[a.index("-s") + 1] if "-s" in a else ""
-def log(event):
-    with open(D / "calls.jsonl", "a") as f:
-        f.write(json.dumps(dict(event=event, cmd=cmd, pid=os.getpid(), argv=a)) + "\n")
-log("start")
-while (D / ("hold_" + cmd)).exists():
-    time.sleep(0.01)
-if (D / ("fail_" + cmd)).exists():
-    print((D / ("fail_" + cmd)).read_text(), file=sys.stderr)
-    sys.exit(1)
-if cmd == "new":
-    (D / "server" / name).touch()
-    (D / "known" / name).touch()
-    print("[colab] Session READY.")
-if cmd == "sessions":
-    if (D / "sessions_output").exists():
-        print((D / "sessions_output").read_text())
-        sys.exit(0)
-    names = sorted(p.name for p in (D / "server").iterdir())
-    if not names:
-        print("[colab] No active sessions found on server.")
-    for n in names:
-        shown = n if (D / "known" / n).exists() else "?"
-        print(f"[{{shown}}] gpu-l4-s-{{n}} | Hardware: L4 | Shape: Standard | Variant: GPU")
-if cmd == "stop":
-    if not (D / "known" / name).exists():
-        print(f"[colab] Session '{{name}}' not found.", file=sys.stderr)
-        sys.exit(1)
-    (D / "known" / name).unlink()
-    (D / "server" / name).unlink()
-    print("[colab] Session terminated.")
-if cmd == "ssh":
-    print("BOOTSTRAP_OK:" + json.dumps(dict(
-        gpu_name="Fake L4", vram_mib=23034, parallel_slots=3, total_ctx=99000)))
-if cmd == "usage":
-    print("Balance: 100.0")
-'''
 
 # Plays a service that opens a session and then dies without any cleanup
 # (`created`: before the setup, `ready`: after it) or stays alive (`alive`).
@@ -94,14 +46,8 @@ OWNER_TIMEOUT = 30
 
 
 def render_colab(workdir: Path) -> Path:
-    """Create the shared work directory and the fake `colab` script inside it."""
-    workdir.mkdir(parents=True, exist_ok=True)
-    (workdir / "server").mkdir(exist_ok=True)
-    (workdir / "known").mkdir(exist_ok=True)
-    script = workdir / "colab"
-    script.write_text(COLAB_TEMPLATE.format(py=sys.executable, d=str(workdir)))
-    script.chmod(0o755)
-    return script
+    """Create the shared work directory and the fake `colab` installation inside it."""
+    return render_api(workdir)
 
 
 def driver_options(workdir: Path, tmp_path: Path) -> dict:
