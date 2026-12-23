@@ -75,13 +75,13 @@ async def listed_context_windows(app) -> list[int]:
     return [entry["context_window"] for entry in entries]
 
 
-@pytest.mark.parametrize("name, window, unavailable", [
-    (QWEN4, 65536, set()),
-    ("gpt-oss-20b", 65536, set()),
-    ("gpt-oss-20b", 65536, {"L4"}),  # runs on a T4, whose slot is smaller
-    ("devstral-2-123b", 73728, set()),
+@pytest.mark.parametrize("name, window, unavailable, gpu", [
+    (QWEN4, 65536, set(), "L4"),
+    ("gpt-oss-20b", 65536, set(), "L4"),
+    ("gpt-oss-20b", 65536, {"L4"}, "T4"),  # the T4 slot is smaller than the reported one
+    ("devstral-2-123b", 73728, set(), "G4"),
 ], ids=["qwen4", "gpt-oss-20b", "gpt-oss-20b-on-t4", "devstral-2-123b"])
-async def test_ac2_model_list_reports_the_largest_slot(name, window, unavailable):
+async def test_ac2_model_list_reports_the_largest_slot(name, window, unavailable, gpu):
     """Every listed model reports the largest configured slot, with and without a GPU."""
     async with serving(Upstream(), preset=name) as (app, m, b):
         closed = await listed_context_windows(app)
@@ -89,7 +89,9 @@ async def test_ac2_model_list_reports_the_largest_slot(name, window, unavailable
         assert b.calls == []
 
         b.quota_fail = unavailable
-        await release(await lease(m))
+        item = await lease(m)
+        assert item.tier_name == gpu
+        await release(item)
         assert set(await listed_context_windows(app)) == {window}
 
 

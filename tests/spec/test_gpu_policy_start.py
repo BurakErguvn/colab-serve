@@ -11,9 +11,29 @@ import asyncio
 import pytest
 
 from colab_serve.config import Settings
+from colab_serve.scheduler import RuntimeState
 from colab_serve.tier_selector import select_tier_for_demand
-from tests.spec.cancelled_support import leave, queued
-from tests.spec.gpu_policy_support import K, lease, release, requested, table, together
+from tests.spec.cancelled_support import (
+    CHAT,
+    COMPLETIONS,
+    JSON,
+    Call,
+    Upstream,
+    leave,
+    queued,
+    serving,
+)
+from tests.spec.gpu_policy_support import (
+    K,
+    chat,
+    completion,
+    finished,
+    lease,
+    release,
+    requested,
+    table,
+    together,
+)
 from tests.spec.shutdown_support import ticks
 
 QWEN4 = Settings(_env_file=None, preset="qwen4-35b-a3b").gpu_tiers
@@ -119,6 +139,46 @@ async def test_ac10_a_long_prompt_that_left_is_not_counted(env):
     assert item.tier_name == "L4"
     assert requested(b) == ["l4"]
     await release(item)
+
+
+# --------------------------------------------------------------------------- AC-27
+
+async def test_ac27_leaving_after_the_start_began_keeps_the_chosen_gpu(env):
+    """Once the start is under way, a long request that leaves does not change the GPU."""
+    b, m = env.new(gpu_tiers=table(**SLOT_SIZES), burst_coalesce_seconds=0.1)
+    b.hold("usage")
+    short = env.spawn(m.acquire(estimated_ctx=1024))
+    long = env.spawn(m.acquire(estimated_ctx=100000))
+    await asyncio.wait_for(b.reached["usage"].wait(), 1)
+    assert m.state == RuntimeState.STARTING
+    assert queued(m) == 2
+    assert b.n("create") == 0
+
+    await leave(long)
+    b.gates["usage"].set()
+    item = await asyncio.wait_for(short, 1)
+    assert item.tier_name == "A100"
+    assert requested(b) == ["a100"]
+    assert b.n("stop") == 0
+    await release(item)
+
+
+# --------------------------------------------------------------------------- AC-28
+
+@pytest.mark.parametrize("path, body", [
+    (CHAT, chat(35256, max_tokens=32768)),
+    (CHAT, chat(35256, max_completion_tokens=32768)),
+    (COMPLETIONS, completion(35256, max_tokens=32768)),
+], ids=["chat-max_tokens", "chat-max_completion_tokens", "completion-max_tokens"])
+async def test_ac28_output_limit_does_not_count_for_the_first_gpu(path, body):
+    """A large output limit does not make a moderate prompt ask for a larger GPU."""
+    up = Upstream(rest=JSON)
+    up.go.set()
+    async with serving(up, gpu_tiers=table(L4=64 * K, A100=128 * K)) as (app, m, b):
+        call = Call(app, path, body)
+        await finished(call)
+        assert call.status == 200
+        assert requested(b) == ["l4"]
 
 
 # --------------------------------------------------------------------------- AC-11

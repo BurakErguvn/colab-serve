@@ -644,16 +644,18 @@ class ColabRuntimeManager:
         except Exception as exc:
             await self._fail_transition("Cold-start provisioning", exc, gen)
 
-    async def _run_prewarm(self, target_tier: str, gen: int) -> None:
+    async def _run_prewarm(self, target_tier: str, context: int, gen: int) -> None:
         try:
-            await self._provision_and_activate(target_tier, gen)
+            await self._provision_and_activate(target_tier, gen, context)
         except Exception as exc:
             await self._fail_transition("Prewarm", exc, gen)
 
-    async def _provision_and_activate(self, desired_tier: str, gen: int) -> None:
+    async def _provision_and_activate(
+        self, desired_tier: str, gen: int, prewarm_ctx: int = 0
+    ) -> None:
         owned = await self._recover_orphan()
         if owned is None:
-            owned = await self._provision_with_fallback(desired_tier, gen)
+            owned = await self._provision_with_fallback(desired_tier, gen, prewarm_ctx)
         await self._activate(owned, gen)
 
     async def _activate(self, owned: _OwnedSession, gen: int) -> None:
@@ -680,15 +682,18 @@ class ColabRuntimeManager:
                 self._state = RuntimeState.STOPPED
                 self._wake_all_waiters_locked(error=exc)
 
-    async def _provision_with_fallback(self, desired_tier_name: str, gen: int) -> _OwnedSession:
+    async def _provision_with_fallback(
+        self, desired_tier_name: str, gen: int, prewarm_ctx: int
+    ) -> _OwnedSession:
         tier_cfg = self._settings.gpu_tiers[desired_tier_name]
         chain = [desired_tier_name] + [
             t for t in tier_cfg.fallback_tiers if t in self._settings.gpu_tiers
         ]
         # The GPU that starts is never replaced, so those too small for the longest prompt that
         # waits come last. If the estimate fits none, the largest slots are the best chance.
+        # The context of the prewarm that began this start counts even if its caller has left.
         tiers = self._settings.gpu_tiers
-        longest = max((w.estimated_ctx for w in self._waiters), default=0)
+        longest = max([prewarm_ctx, *(w.estimated_ctx for w in self._waiters)])
         required_ctx = min(longest, largest_slot_ctx(tiers))
         chain.sort(key=lambda t: tiers[t].max_ctx_per_slot < required_ctx)
 
@@ -867,7 +872,9 @@ class ColabRuntimeManager:
                     self._state = RuntimeState.STARTING
                     self._transition_task = self._spawn(
                         self._run_prewarm(
-                            self.select_tier_name(max(1, agents), context), self._generation
+                            self.select_tier_name(max(1, agents), context),
+                            context,
+                            self._generation,
                         ),
                         name="colab-serve-prewarm",
                     )

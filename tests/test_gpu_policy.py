@@ -282,6 +282,10 @@ async def test_the_longest_prompt_that_stays_chooses_the_gpu(long_one_leaves):
         long.cancel()
     tier = "L4" if long_one_leaves else "A100"
     assert (await within(short)).tier_name == tier
+    if long_one_leaves:
+        assert long.cancelled()
+    else:
+        assert (await within(long)).tier_name == tier
     assert requested(b) == [tier]
 
 
@@ -401,6 +405,7 @@ async def test_calls_at_every_turn_of_an_idle_stop(kind, leaves, caplog):
             call.cancel()
         await asyncio.wait([call], timeout=1)
         assert call.done(), k
+        assert (leaves and call.cancelled()) or call.exception() is None, k
         await ticks(ENOUGH)
         await ticks(ENOUGH)
         assert m.state == (RuntimeState.READY if b.server else RuntimeState.STOPPED), k
@@ -585,6 +590,40 @@ async def test_prewarm_without_a_gpu_follows_the_number_of_agents(load, refused,
     assert (requested(b), b.n("stop")) == (tiers, 0)
 
 
+@pytest.mark.parametrize("arrival", [None, 0, 1, 4])
+async def test_the_context_of_a_prewarm_counts_after_its_caller_left(arrival):
+    """T4 is the next cheaper GPU after L4, but its slots are smaller than the default context."""
+    outcomes = set()
+    for k in range(1, 40):  # event loop turns from the call to the leaving caller
+        b, m = make(preset="gpt-oss-20b")
+        b.quota_fail = {"L4"}
+        prewarm = asyncio.create_task(m.prewarm())
+        await ticks(k)
+        assert m.state != RuntimeState.STOPPED, k
+        prewarm.cancel()
+        if arrival is not None:
+            await ticks(arrival)
+            assert (await within(m.acquire(1024))).tier_name == "A100", k
+        await asyncio.wait([prewarm], timeout=1)
+        await ticks(ENOUGH)
+        assert prewarm.cancelled() or prewarm.exception() is None, k
+        assert m.active_session is not None and m.active_session.tier.name == "A100", k
+        assert (m.state, requested(b), b.n("stop")) == (RuntimeState.READY, ["L4", "A100"], 0), k
+        outcomes.add(prewarm.cancelled())
+    assert outcomes == {True, False}
+
+
+async def test_a_longer_prompt_that_joins_a_prewarm_still_counts():
+    b, m = make(preset="gpt-oss-20b")
+    b.quota_fail = {"L4"}
+    prewarm = asyncio.create_task(m.prewarm(context=32_768))
+    await ticks(1)
+    lease = await within(m.acquire(60_000))
+    status = await within(prewarm)
+    assert (lease.tier_name, status["active_session"]["tier"]) == ("A100", "A100")
+    assert requested(b) == ["L4", "A100"]
+
+
 async def test_prewarm_joins_a_running_start_at_every_turn():
     for k in range(40):
         b, m = make()
@@ -622,11 +661,14 @@ async def test_prewarm_refuses_a_context_that_no_gpu_has():
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             await ticks(20)
             b.calls.clear()
-            response = await post_prewarm(client, {"context": 65_537})
-            assert (response.status_code, b.calls) == (400, [])
-            assert "65536" in response.json()["detail"]
+            for context in (65_537, 1_048_577):
+                response = await post_prewarm(client, {"context": context})
+                assert (response.status_code, b.calls) == (400, [])
+                assert "65536" in response.json()["detail"]
             assert (await post_prewarm(client, {"context": 65_536})).status_code == 200
-            assert (await post_prewarm(client, {"context": 65_537})).status_code == 400
+            for context in (65_537, 1_048_577):
+                assert (await post_prewarm(client, {"context": context})).status_code == 400
+            assert (await post_prewarm(client, {"context": 1023})).status_code == 422
             assert (b.n("create"), b.n("stop")) == (1, 0)
 
 

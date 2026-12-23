@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `COLAB_SERVE_ORPHAN_CHECK_SECONDS` (default 300) and `COLAB_SERVE_STATE_DIR` (default `~/.local/state/colab-serve`), used to find Colab sessions left behind by a crash.
 
 ### Changed
-- **The default model starts on L4** ([#28](https://github.com/BurakErguvn/colab-serve/issues/28)), with 2 slots of 64K context and the `UD-IQ4_XS` quant; A100 and G4 are the fallbacks. It used to ask for an A100 first, which Colab never had available in our tests. With `--quant UD-Q4_K_M` or a larger quant, or with `--no-engram-offload`, the model does not fit on L4 and starts on A100 as before.
+- **The default model starts on L4** ([#28](https://github.com/BurakErguvn/colab-serve/issues/28)), with 2 slots of 64K context and the `UD-IQ4_XS` quant; A100 and G4 are the fallbacks. It used to ask for an A100 first, which Colab never had available in our tests. With any other quant that is not smaller than `IQ4_XS`, for example `--quant UD-Q4_K_M`, or with `--no-engram-offload`, it starts on A100 as before.
 - **Every model that runs on an L4 now asks for it first**, and the number of waiting requests no longer matters. `gpt-oss-20b`, `gemma-4-12b` and small custom models used to start on a T4 for a single request; T4 is now used only if no L4 is available. An L4 uses more compute units per hour than a T4.
 - **A running GPU is no longer stopped to look for a larger one** ([#13](https://github.com/BurakErguvn/colab-serve/issues/13)). Requests beyond its slots wait on the GPU and are answered in order of arrival. `/admin/prewarm` also keeps a running GPU, resets its idle time and returns at once.
 - **A prompt that is too long gets a `400` error** with the type `exceed_context_size_error`. If it is certainly too long for every GPU that can run the model, no GPU is started for it. `/admin/prewarm` answers `400` if `context` is larger than any slot.
@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`max_tokens` and `max_completion_tokens` no longer affect which GPU is chosen**; they are still passed to the model unchanged. A client that sends a short prompt and really wants a very long answer no longer gets a bigger GPU for that reason alone: when the context fills up, the answer ends with `finish_reason: "length"`.
 - The request log line shows `min_slot_ctx=` (the smallest context per request that fits) instead of `est_ctx=`.
 - `colab-serve stop` waits up to 50 seconds for the server to answer (was 30).
-- The README shows the GPUs that colab-serve really selects ([#15](https://github.com/BurakErguvn/colab-serve/issues/15)): five presets start on A100 or G4, not on L4.
+- The README shows the GPUs that colab-serve really selects ([#15](https://github.com/BurakErguvn/colab-serve/issues/15)); the table used to list an L4 for models that never start on one.
 - macOS: the `launchd` service now sets `ExitTimeOut` to 45 seconds. Run `colab-serve service install` again to apply it.
 
 ### Removed

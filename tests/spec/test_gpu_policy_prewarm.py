@@ -10,12 +10,20 @@ import asyncio
 import json
 
 import pytest
+import pytest_asyncio
 
 from colab_serve.scheduler import RuntimeState
-from tests.spec.cancelled_support import Call, Upstream, serving
+from tests.spec.cancelled_support import Call, Upstream, leave, serving
 from tests.spec.gpu_policy_support import K, finished, lease, release, requested, table
-from tests.spec.orphan_support import start
-from tests.spec.shutdown_support import eventually, idle_session
+from tests.spec.orphan_support import OrphanEnv, start
+from tests.spec.shutdown_support import eventually, idle_session, ticks
+
+
+@pytest_asyncio.fixture
+async def oenv():
+    e = OrphanEnv()
+    yield e
+    await e.close()
 
 
 def devstral(env, **overrides):
@@ -48,8 +56,8 @@ async def test_ac21_prewarm_keeps_the_running_gpu(env, agents, context, leased):
 async def test_ac21_prewarm_restarts_the_idle_time(env):
     """A prewarm of an idle GPU starts its idle time again."""
     b, m = devstral(env, idle_timeout_seconds=0.6)
-    await start(m)
     await idle_session(m)
+    await start(m)
     await asyncio.sleep(0.4)
     await prewarm(m)
     await asyncio.sleep(0.35)
@@ -92,6 +100,52 @@ async def test_ac22_prewarm_context_orders_the_fallback(env, options, tier, aske
     assert b.n("stop") == 0
 
 
+async def held_search(oenv):
+    """A manager without an L4 whose search for earlier sessions is held."""
+    b, m = oenv.new(preset="gpt-oss-20b")
+    b.quota_fail = {"L4"}
+    b.hold("list")
+    return b, m
+
+
+@pytest.mark.parametrize("late_request", [False, True], ids=["nobody", "short-request"])
+async def test_ac22_context_counts_although_the_prewarm_caller_left(oenv, late_request):
+    """A start begun by a prewarm goes on for its context after the caller has left."""
+    b, m = await held_search(oenv)
+    warm = oenv.spawn(m.prewarm())
+    await asyncio.wait_for(b.reached["list"].wait(), 1)
+    await leave(warm)
+    request = None
+    if late_request:
+        request = oenv.spawn(m.acquire(estimated_ctx=1024))
+        await ticks(5)
+    b.gates["list"].set()
+
+    await eventually(lambda: m.state == RuntimeState.READY, 1, "state READY")
+    assert m.active_session.tier.name == "A100"
+    assert requested(b) == ["l4", "a100"]
+    if request is not None:
+        item = await asyncio.wait_for(request, 1)
+        assert item.tier_name == "A100"
+        await release(item)
+
+
+async def test_ac22_longer_request_joining_a_prewarm_orders_the_fallback(oenv):
+    """A longer prompt that joins a prewarm's start counts for the fallback order."""
+    b, m = await held_search(oenv)
+    warm = oenv.spawn(m.prewarm(context=32768))
+    await asyncio.wait_for(b.reached["list"].wait(), 1)
+    request = oenv.spawn(m.acquire(estimated_ctx=60000))
+    await ticks(5)
+    b.gates["list"].set()
+
+    status, item = await asyncio.wait_for(asyncio.gather(warm, request), 1)
+    assert status["active_session"]["tier"] == "A100"
+    assert item.tier_name == "A100"
+    assert requested(b) == ["l4", "a100"]
+    await release(item)
+
+
 # --------------------------------------------------------------------------- AC-23
 
 async def test_ac23_prewarm_joins_a_start_under_way(env):
@@ -121,14 +175,15 @@ async def post_prewarm(app, body):
     return call.status, json.loads(call.body)
 
 
+@pytest.mark.parametrize("context", [65537, 1048577])
 @pytest.mark.parametrize("running", [False, True], ids=["gpu-off", "gpu-ready"])
-async def test_ac24_context_larger_than_every_slot_is_refused(running):
+async def test_ac24_context_larger_than_every_slot_is_refused(running, context):
     """A prewarm context beyond the largest slot is a 400 and never touches a GPU."""
     async with serving(Upstream()) as (app, m, b):
         if running:
             await release(await lease(m))
         calls = list(b.calls)
-        status, body = await post_prewarm(app, {"context": 65537})
+        status, body = await post_prewarm(app, {"context": context})
         assert status == 400
         assert "65536" in str(body["detail"])
         assert b.calls == calls

@@ -37,7 +37,7 @@ _EVENT_ENDS = (b"\n\n", b"\r\n\r\n")
 
 class PrewarmRequest(BaseModel):
     agents: int = Field(default=1, ge=1, le=32)
-    context: int = Field(default=65536, ge=1024, le=1048576)
+    context: int = Field(default=65536, ge=1024)
 
 
 async def _next_item(output: asyncio.Queue[Any], deadline: float | None) -> Any:

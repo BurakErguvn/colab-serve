@@ -23,7 +23,7 @@ flowchart LR
     VM -->|"127.0.0.1:18080\nllama-server"| P
 ```
 
-Your coding harness never needs to know whether `T4`, `L4`, `A100`, or `G4` is running underneath. It talks to a single standard OpenAI endpoint (`http://127.0.0.1:8000/v1`), chooses its **reasoning effort** and **context size**, and `colab-serve` transparently handles GPU allocation, scaling, tunneling, and idle teardown.
+Your coding harness never needs to know whether `T4`, `L4`, `A100`, or `G4` is running underneath. It talks to a single standard OpenAI endpoint (`http://127.0.0.1:8000/v1`), chooses its **reasoning effort**, sees the **context window**, and `colab-serve` transparently handles GPU selection, tunneling, and idle teardown.
 
 More detailed diagrams: [docs/model](docs/model/README.md).
 
@@ -43,7 +43,7 @@ More detailed diagrams: [docs/model](docs/model/README.md).
   - **A running GPU is never stopped to look for a larger one.** Colab refused a second GPU in our tests, so the working one would have to stop before anyone knows whether the larger one is available. To move to a larger GPU, run `colab-serve stop` and then ask for it with [`/admin/prewarm`](#admin-http-endpoints).
   - **Context limit:** a request can use 64K tokens, prompt and answer together, with every preset (`devstral-2-123b`: 72K; `gpt-oss-20b` on T4: 56K). A longer prompt gets a `400` error with the type `exceed_context_size_error`, and the GPU keeps running.
   - **Cold-start burst coalescing (`2.5s`):** Requests that arrive together share one start, and the longest prompt among them decides how much context the GPU needs.
-  - **Automatic fallback:** When Colab refuses a GPU, the next cheaper eligible tiers are tried, then the more expensive ones. The refused tier is then skipped for a while.
+  - **Automatic fallback:** When Colab refuses a GPU, the next cheaper eligible tiers are tried, then the more expensive ones. Tiers with too little context for the longest waiting prompt come last. The refused tier is then skipped for a while.
 - **Zero VPS / FRP / Caddy:** Uses official `google-colab-cli`'s `colab ssh --proxy-mode` as an OpenSSH `ProxyCommand` to forward remote `127.0.0.1:18080` directly to local `127.0.0.1:18080`.
 - **Fast Cold Start via Hugging Face + Prebuilt CUDA `llama-server`:** Pulls the matching Ubuntu CUDA release tarball from `ggml-org/llama.cpp` and downloads GGUF shards straight to Colab's local NVMe SSD using `huggingface_hub` (about 2–4.5 min total cold start measured on L4, avoiding slow Google Drive FUSE random I/O).
 - **First-Class Reasoning Controls (`Qwen4-35B-A3B`):** Supports `reasoning_effort` (`off`/`none`, `low`, `high`, `xhigh`), `preserve_thinking`, convenience model aliases (`qwen4-35b-a3b:low`, `:high`, `:xhigh`, `:off`), and automatic Qwen4 sampling defaults when not overridden by the client.
