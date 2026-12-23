@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `COLAB_SERVE_GOOGLE_CLOUD_PROJECT`, the Google Cloud project used for the Colab API. `colab-serve check` tests it without starting a GPU, and `colab-serve service install` passes it on to the service.
 - **Streaming clients get a keepalive comment (`: keepalive`) after every 10 seconds of silence** ([#1](https://github.com/BurakErguvn/colab-serve/issues/1)), while a GPU starts, while the model reads a long prompt, and between tokens. SSE clients ignore it. Change the interval with `COLAB_SERVE_SSE_KEEPALIVE_SECONDS`; `0` turns it off.
+- `docs/benchmarks.md`, with the measured speed, coding score and cost of the models that have been run live.
 - `COLAB_SERVE_ORPHAN_CHECK_SECONDS` (default 300) and `COLAB_SERVE_STATE_DIR` (default `~/.local/state/colab-serve`), used to find Colab sessions left behind by a crash.
 
 ### Changed
@@ -22,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`max_tokens` and `max_completion_tokens` no longer affect which GPU is chosen**; they are still passed to the model unchanged. A client that sends a short prompt and really wants a very long answer no longer gets a bigger GPU for that reason alone: when the context fills up, the answer ends with `finish_reason: "length"`.
 - The request log line shows `min_slot_ctx=` (the smallest context per request that fits) instead of `est_ctx=`.
 - `colab-serve stop` waits up to 50 seconds for the server to answer (was 30).
+- The README shows the GPUs that colab-serve really selects ([#15](https://github.com/BurakErguvn/colab-serve/issues/15)): the default model and five other presets start on A100 or G4, not on L4. The `.env.example` file has the same promotion threshold as the code (4).
 - macOS: the `launchd` service now sets `ExitTimeOut` to 45 seconds. Run `colab-serve service install` again to apply it.
 
 ### Fixed

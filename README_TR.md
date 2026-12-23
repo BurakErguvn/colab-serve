@@ -33,18 +33,21 @@ Daha ayrıntılı diyagramlar (İngilizce): [docs/model](docs/model/README.md).
 
 - **Sıfıra Ölçeklenme (10 Dakika Idle Kapanma):** İlk istekte Colab GPU VM'i otomatik açar, aktif istek kalmadıktan **10 dakika** (`600s`, ayarlanabilir) sonra siler. Her oturumun başında/sonunda `colab usage` farkını loglar.
 - **İç Otomatik GPU Ölçekleyici:**
-  - **Soğuk başlangıçta burst toplama (`2.5 sn`):** Orkestratör aynı anda 8 agent gönderdiğinde ilk 2.5 saniyede istekleri toplayıp `L4`'e hiç uğramadan doğrudan `G4`/`A100` açar.
-  - **Otomatik katman seçimi:**
-    | Eşzamanlı Agent | Context İhtiyacı | Hedef Colab GPU | Varsayılan Qwen4 Quant | Slot / Toplam Context |
-    | :---: | :---: | :---: | :---: | :---: |
-    | `1 – 2` | `<= 64K` | **L4 (24 GB)** | `UD-IQ4_XS` | `2 slot / 128K` (Engram Host RAM'de) |
-    | `3 – 5` | `64K – 128K` | **A100 (40/80 GB)** | `UD-Q4_K_M` | `6 slot / 384K` (40GB/80GB otomatik uyum) |
-    | `6+` | `> 128K` | **G4 (96 GB RTX PRO 6000)** | `UD-Q4_K_M` | `8 slot / 512K` (Engram VRAM'de) |
-  - **Otomatik kota fallback'i:** `G4 → A100 → L4` (kota doluysa bekleme süresiyle alt karta düşer).
-  - **Sıcak oturumda otomatik terfi (Drain & Promote):** `L4` açıkken ani çoklu agent yükü ya da istek başına düşen bağlama sığmayan bir prompt gelirse yeni istekleri kuyrukta tutar, mevcut isteği tamamlayıp `A100`/`G4`'e geçer. Uzun prompt, yalnızca üst kartta istek başına bağlam daha büyükse geçiş başlatır; `max_tokens` hiçbir zaman başlatmaz.
+  - **Soğuk başlangıçta burst toplama (`2.5 sn`):** Orkestratör aynı anda 8 agent gönderdiğinde ilk 2.5 saniyede istekleri toplayıp doğrudan yeterli slotu olan GPU'yu açar.
+  - **Otomatik katman seçimi**, varsayılan model için (`colab-serve plan` her model için gösterir):
+    | Eşzamanlı İstek | Hedef Colab GPU | Quant | Slot / Toplam Context |
+    | :---: | :---: | :---: | :---: |
+    | `1 – 6` | **A100 (40/80 GB)** | `UD-Q4_K_M` | `6 slot / 384K` |
+    | `7+` | **G4 (96 GB RTX PRO 6000)** | `UD-Q4_K_M` | `8 slot / 512K` |
+
+    Toplam context slotlara eşit bölünür; burada her istek 64K kullanabilir.
+  - **Varsayılan model L4'te başlamaz.** Colab'da çoğu zaman boş A100 ya da G4 bulunmaz; istekler o zaman `503` alır. Bu olursa L4'te de çalışan bir preset kullanın: `gpt-oss-20b` orada denendi; `devstral-small` ve `gemma-4-12b` de sığmalı.
+  - **Otomatik fallback:** Colab bir GPU'yu vermezse uygun olan diğer kartlar denenir, önce ucuz olanlar. Verilmeyen kart bir süre atlanır.
+  - **Sıcak oturumda otomatik terfi (Drain & Promote):** Çalışan GPU'nun slotlarına sığmayan ani bir yük ya da istek başına düşen bağlama sığmayan bir prompt gelirse yeni istekleri kuyrukta tutar, süren istekleri tamamlar, çalışan GPU'yu kapatıp daha büyüğünü ister. Önce kapatması gerekir, çünkü denemelerimizde Colab ikinci bir GPU vermedi. Uzun prompt, yalnızca üst kartta istek başına bağlam daha büyükse geçiş başlatır; `max_tokens` hiçbir zaman başlatmaz.
 - **VPS / FRP / Caddy Yok:** Resmi `google-colab-cli`'nin `colab ssh --proxy-mode` özelliğini OpenSSH `ProxyCommand` olarak kullanır ve uzak `127.0.0.1:18080` portunu doğrudan yerel `127.0.0.1:18080` portuna tüneller.
-- **Hızlı Soğuk Başlatma:** `ggml-org/llama.cpp` GitHub Release'lerinden hazır Ubuntu CUDA binary'sini ve Hugging Face Hub'dan `hf_transfer` ile GGUF dosyalarını doğrudan Colab yerel NVMe SSD'sine indirir (~1.5–3 dk; yavaş Google Drive FUSE darboğazı yok).
+- **Hızlı Soğuk Başlatma:** `ggml-org/llama.cpp` GitHub Release'lerinden hazır Ubuntu CUDA binary'sini ve Hugging Face Hub'dan `hf_transfer` ile GGUF dosyalarını doğrudan Colab yerel NVMe SSD'sine indirir (L4'te ölçülen toplam açılış yaklaşık 2–4,5 dk; yavaş Google Drive FUSE darboğazı yok).
 - **Yerleşik Düşünme Gücü Ayarı (`Qwen4-35B-A3B`):** `reasoning_effort` (`off`/`none`, `low`, `high`, `xhigh`), `preserve_thinking`, opsiyonel model alias'ları (`qwen4-35b-a3b:low`, `:high`, `:xhigh`, `:off`) ve istemci elle ezmediyse Qwen4'ün resmi sampling parametrelerini otomatik uygular.
+- **Benchmark:** Canlı çalıştırdığımız modellerin hızı, kodlama puanı ve CU maliyeti [docs/benchmarks.md](docs/benchmarks.md) dosyasında (İngilizce).
 - **Herhangi Bir GGUF Modeli:** CLI bayrakları veya `.env` ile Llama, DeepSeek, Gemma, Mistral ya da Qwen3/4 GGUF modellerini tek komutla çalıştırabilirsiniz.
 
 ---
@@ -134,27 +137,6 @@ uv run colab-serve serve \
 
 OpenAI-uyumlu API artık `http://127.0.0.1:8000/v1` adresinde hazırdır.
 
----
-
-## Hazır Model Preset'leri ve Otomatik GPU Katman Seçimi
-
-`colab-serve`, her modelin **4-bit ağırlık boyutu**, **aktif MoE/Dense parametre sayısı (bellek bant genişliği)** ve **KV-cache maliyetine** göre uyumlu Colab GPU'larını (`T4 16GB`, `L4 24GB`, `A100 40/80GB`, `G4 96GB`) otomatik hesaplar:
-
-| Preset | Mimari | 4-bit Boyut | Uyumlu Colab GPU'ları | Düşünme | Hugging Face Repo |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| `qwen4-35b-a3b` *(varsayılan)* | 35B MoE + 20B Engram (3.8B aktif) | ~18 GB (+12 GB) | `L4 → A100 → G4` | `off/low/high/xhigh` | `unsloth/Qwen4-35B-A3B-GGUF` |
-| `qwen3.6-35b-a3b` | 35B MoE (3B aktif) | ~19 GB | `L4 → A100 → G4` | `off/low/high` | `unsloth/Qwen3.6-35B-A3B-GGUF` |
-| `qwen3-coder-30b` | 30.5B MoE (3.3B aktif) | ~17.5 GB | `L4 → A100 → G4` | kapalı | `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` |
-| `glm-4.7-flash` | 30B MoE (3B aktif) | ~17.5 GB | `L4 → A100 → G4` | `off/low/high` | `unsloth/GLM-4.7-Flash-GGUF` |
-| `gemma-4-26b-a4b` | 26B MoE (4B aktif) | ~16 GB | `L4 → A100 → G4` | `off/low/high` | `unsloth/gemma-4-26B-A4B-it-GGUF` |
-| `gemma-4-31b` | 31B Dense | ~18.5 GB | `L4 → A100 → G4` | `off/low/high` | `unsloth/gemma-4-31B-it-GGUF` |
-| `gemma-4-12b` | 12B Dense | ~7.5 GB | `T4 → L4 → A100 → G4` | `off/low/high` | `unsloth/gemma-4-12b-it-GGUF` |
-| `devstral-small` | 24B Dense (SWE) | ~14.5 GB | `L4 → A100 → G4` | kapalı | `unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF` |
-| `devstral-2-123b` | 123B Dense (SWE) | ~71 GB | `G4` | kapalı | `unsloth/Devstral-2-123B-Instruct-2512-GGUF` |
-| `gpt-oss-20b` | 21B MoE (3.6B aktif) | ~12 GB | `T4 → L4 → A100 → G4` | `low/medium/high` | `unsloth/gpt-oss-20b-GGUF` |
-| `gpt-oss-120b` | 117B MoE (5.1B aktif) | ~65 GB | `G4` | `low/medium/high` | `unsloth/gpt-oss-120b-GGUF` |
-| `llama-4-scout` | 109B MoE (17B aktif) | ~60 GB | `G4` | kapalı | `unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF` |
-
 ### 6. Bilgisayar Açılışında Otomatik Başlatma (Arka Plan Servisi)
 
 Yerel proxy'nin bilgisayar her açıldığında otomatik başlamasını sağlayabilirsiniz (Linux `systemd --user` & macOS `launchd`) — **boşta dururken sıfır Colab kredisi harcar**:
@@ -177,6 +159,27 @@ uv run colab-serve service uninstall
 Servis durdurulunca süren yanıtlara bitmeleri için en çok 30 saniye verilir, GPU bekleyen istekler `503` alır ve Colab oturumu kapatılır. Bu en çok yaklaşık 40 saniye sürer. Colab bu sürede yanıt vermezse günlükte oturumun adı yazar; `colab-serve stop --force-colab` onu kapatır.
 
 colab-serve çökerse ya da elektrik kesilirse Colab oturumu açık kalabilir. Yeniden başlayan colab-serve ikinci bir GPU istemeden ona bağlanır; oturum güncel ayarlara uymuyorsa kapatır. Yalnızca kendi kaydettiği oturumlara dokunur; not defterlerine ve elle açtığınız oturumlara dokunmaz. `colab-serve service restart` olağan bir durdurmadır, GPU'yu da kapatır.
+
+---
+
+## Hazır Model Preset'leri ve Otomatik GPU Katman Seçimi
+
+`colab-serve`, her modelin **4-bit ağırlık boyutu**, **aktif MoE/Dense parametre sayısı (bellek bant genişliği)** ve **KV-cache maliyetine** göre uyumlu Colab GPU'larını (`T4 16GB`, `L4 24GB`, `A100 40/80GB`, `G4 96GB`) otomatik hesaplar:
+
+| Preset | Mimari | 4-bit Boyut | Uyumlu Colab GPU'ları | Düşünme | Hugging Face Repo |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `qwen4-35b-a3b` *(varsayılan)* | 35B MoE + 20B Engram (3.8B aktif) | ~18 GB (+12 GB) | `A100 → G4` | `off/low/high/xhigh` | `unsloth/Qwen4-35B-A3B-GGUF` |
+| `qwen3.6-35b-a3b` | 35B MoE (3B aktif) | ~19 GB | `A100 → G4` | `off/low/high` | `unsloth/Qwen3.6-35B-A3B-GGUF` |
+| `qwen3-coder-30b` | 30.5B MoE (3.3B aktif) | ~17.5 GB | `A100 → G4` | kapalı | `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` |
+| `glm-4.7-flash` | 30B MoE (3B aktif) | ~17.5 GB | `A100 → G4` | `off/low/high` | `unsloth/GLM-4.7-Flash-GGUF` |
+| `gemma-4-26b-a4b` | 26B MoE (4B aktif) | ~16 GB | `A100 → G4` | `off/low/high` | `unsloth/gemma-4-26B-A4B-it-GGUF` |
+| `gemma-4-31b` | 31B Dense | ~18.5 GB | `A100 → G4` | `off/low/high` | `unsloth/gemma-4-31B-it-GGUF` |
+| `gemma-4-12b` | 12B Dense | ~7.5 GB | `T4 → L4 → A100 → G4` | `off/low/high` | `unsloth/gemma-4-12b-it-GGUF` |
+| `devstral-small` | 24B Dense (SWE) | ~14.5 GB | `L4 → A100 → G4` | kapalı | `unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF` |
+| `devstral-2-123b` | 123B Dense (SWE) | ~71 GB | `G4` | kapalı | `unsloth/Devstral-2-123B-Instruct-2512-GGUF` |
+| `gpt-oss-20b` | 21B MoE (3.6B aktif) | ~12 GB | `T4 → L4 → A100 → G4` | `low/medium/high` | `unsloth/gpt-oss-20b-GGUF` |
+| `gpt-oss-120b` | 117B MoE (5.1B aktif) | ~65 GB | `G4` | `low/medium/high` | `unsloth/gpt-oss-120b-GGUF` |
+| `llama-4-scout` | 109B MoE (17B aktif) | ~60 GB | `G4` | kapalı | `unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF` |
 
 ---
 
