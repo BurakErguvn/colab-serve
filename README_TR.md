@@ -6,7 +6,7 @@
 
 > **[Read in English (README.md)](README.md)**
 
-**Google Colab GPU'ları üzerinde sıfıra ölçeklenen (scale-to-zero) OpenAI-uyumlu LLM sunucusu** — otomatik `L4 / A100 / G4` GPU seçimi, VPS/FRP/Caddy gerektirmeyen yerel OpenSSH tüneli ve **OpenCode**, **Pi** ile çoklu-agent orkestratörleri için yerleşik düşünme gücü (`reasoning_effort`) desteği.
+**Google Colab GPU'ları üzerinde sıfıra ölçeklenen (scale-to-zero) OpenAI-uyumlu LLM sunucusu** — otomatik `T4 / L4 / A100 / G4` GPU seçimi, VPS/FRP/Caddy gerektirmeyen yerel OpenSSH tüneli ve **OpenCode**, **Pi** ile çoklu-agent orkestratörleri için yerleşik düşünme gücü (`reasoning_effort`) desteği.
 
 `llama.cpp` üzerinden **herhangi bir Hugging Face GGUF modeliyle** çalışır; varsayılan hazır profil olarak **`Qwen4-35B-A3B`** ile gelir.
 
@@ -18,12 +18,12 @@
 flowchart LR
     H["OpenCode / Pi / Agent'lar"] -->|"OpenAI API\n(model + reasoning_effort)"| P["colab-serve\nYerel Proxy (127.0.0.1:8000)"]
     P --> S["İç Otomatik Ölçekleyici\n(Burst Toplama · GPU Seçimi · Terfi · 10 dk Idle Kapanma)"]
-    S -->|"Colab API: açma / silme\ncolab ssh: kurulum ve tünel"| VM["Google Colab GPU VM\n(L4 · A100 · G4)"]
-    HF["Hugging Face Hub\n(hf_transfer ile GGUF)"] -->|"~1-2 dk taze indirme\nyerel NVMe SSD'ye"| VM
+    S -->|"Colab API: açma / silme\ncolab ssh: kurulum ve tünel"| VM["Google Colab GPU VM\n(T4 · L4 · A100 · G4)"]
+    HF["Hugging Face Hub\n(huggingface_hub ile GGUF)"] -->|"~1-2 dk taze indirme\nyerel NVMe SSD'ye"| VM
     VM -->|"127.0.0.1:18080\nllama-server"| P
 ```
 
-OpenCode, Pi veya orkestratörünüz arka planda `L4`, `A100` ya da `G4` çalıştığını hiç bilmez. Karşısında standart bir OpenAI endpoint'i (`http://127.0.0.1:8000/v1`), **düşünme gücü (`reasoning_effort`)** ve **context window** görür; GPU seçimi, tünel, terfi ve kapanma tamamen `colab-serve` içinde otomatik yürütülür.
+OpenCode, Pi veya orkestratörünüz arka planda `T4`, `L4`, `A100` ya da `G4` çalıştığını hiç bilmez. Karşısında standart bir OpenAI endpoint'i (`http://127.0.0.1:8000/v1`), **düşünme gücü (`reasoning_effort`)** ve **context window** görür; GPU seçimi, tünel, terfi ve kapanma tamamen `colab-serve` içinde otomatik yürütülür.
 
 Daha ayrıntılı diyagramlar (İngilizce): [docs/model](docs/model/README.md).
 
@@ -40,12 +40,12 @@ Daha ayrıntılı diyagramlar (İngilizce): [docs/model](docs/model/README.md).
     | `1 – 6` | **A100 (40/80 GB)** | `UD-Q4_K_M` | `6 slot / 384K` |
     | `7+` | **G4 (96 GB RTX PRO 6000)** | `UD-Q4_K_M` | `8 slot / 512K` |
 
-    Toplam context slotlara eşit bölünür; burada her istek 64K kullanabilir.
+    Toplam context slotlara eşit bölünür; burada her istek 64K kullanabilir. Seçim şu an daha fazlasını varsayıyor: `colab-serve plan` A100 için 128K, G4 için 256K gösterir ve 128K üstü bir prompt, slotları daha büyük olmadığı halde G4 seçtirir ([#25](https://github.com/BurakErguvn/colab-serve/issues/25)).
   - **Varsayılan model L4'te başlamaz.** Colab'da çoğu zaman boş A100 ya da G4 bulunmaz; istekler o zaman `503` alır. Bu olursa L4'te de çalışan bir preset kullanın: `gpt-oss-20b` orada denendi; `devstral-small` ve `gemma-4-12b` de sığmalı.
-  - **Otomatik fallback:** Colab bir GPU'yu vermezse uygun olan diğer kartlar denenir, önce ucuz olanlar. Verilmeyen kart bir süre atlanır.
-  - **Sıcak oturumda otomatik terfi (Drain & Promote):** Çalışan GPU'nun slotlarına sığmayan ani bir yük ya da istek başına düşen bağlama sığmayan bir prompt gelirse yeni istekleri kuyrukta tutar, süren istekleri tamamlar, çalışan GPU'yu kapatıp daha büyüğünü ister. Önce kapatması gerekir, çünkü denemelerimizde Colab ikinci bir GPU vermedi. Uzun prompt, yalnızca üst kartta istek başına bağlam daha büyükse geçiş başlatır; `max_tokens` hiçbir zaman başlatmaz.
+  - **Otomatik fallback:** Colab bir GPU'yu vermezse önce bir alt düzeydeki uygun kartlar, sonra daha pahalı olanlar denenir. Verilmeyen kart bir süre atlanır.
+  - **Sıcak oturumda otomatik terfi (Drain & Promote):** Çalışan GPU'nun slotlarına sığmayan ani bir yük ya da istek başına düşen bağlama sığmayan bir prompt gelirse yeni istekleri kuyrukta tutar, süren istekleri tamamlar, çalışan GPU'yu kapatıp daha büyüğünü ister. Önce kapatması gerekir, çünkü denemelerimizde Colab ikinci bir GPU vermedi. `L4` yük nedeniyle ancak 4 istekten itibaren değiştirilir (`COLAB_SERVE_PROMOTE_QUEUE_THRESHOLD`). Uzun prompt, yalnızca üst kartta istek başına bağlam daha büyükse geçiş başlatır; `max_tokens` hiçbir zaman başlatmaz.
 - **VPS / FRP / Caddy Yok:** Resmi `google-colab-cli`'nin `colab ssh --proxy-mode` özelliğini OpenSSH `ProxyCommand` olarak kullanır ve uzak `127.0.0.1:18080` portunu doğrudan yerel `127.0.0.1:18080` portuna tüneller.
-- **Hızlı Soğuk Başlatma:** `ggml-org/llama.cpp` GitHub Release'lerinden hazır Ubuntu CUDA binary'sini ve Hugging Face Hub'dan `hf_transfer` ile GGUF dosyalarını doğrudan Colab yerel NVMe SSD'sine indirir (L4'te ölçülen toplam açılış yaklaşık 2–4,5 dk; yavaş Google Drive FUSE darboğazı yok).
+- **Hızlı Soğuk Başlatma:** `ggml-org/llama.cpp` GitHub Release'lerinden hazır Ubuntu CUDA binary'sini ve Hugging Face Hub'dan `huggingface_hub` ile GGUF dosyalarını doğrudan Colab yerel NVMe SSD'sine indirir (L4'te ölçülen toplam açılış yaklaşık 2–4,5 dk; yavaş Google Drive FUSE darboğazı yok).
 - **Yerleşik Düşünme Gücü Ayarı (`Qwen4-35B-A3B`):** `reasoning_effort` (`off`/`none`, `low`, `high`, `xhigh`), `preserve_thinking`, opsiyonel model alias'ları (`qwen4-35b-a3b:low`, `:high`, `:xhigh`, `:off`) ve istemci elle ezmediyse Qwen4'ün resmi sampling parametrelerini otomatik uygular.
 - **Benchmark:** Canlı çalıştırdığımız modellerin hızı, kodlama puanı ve CU maliyeti [docs/benchmarks.md](docs/benchmarks.md) dosyasında (İngilizce).
 - **Herhangi Bir GGUF Modeli:** CLI bayrakları veya `.env` ile Llama, DeepSeek, Gemma, Mistral ya da Qwen3/4 GGUF modellerini tek komutla çalıştırabilirsiniz.

@@ -6,7 +6,7 @@
 
 > **[Türkçe Dokümantasyon için tıklayın (README_TR.md)](README_TR.md)**
 
-**Scale-to-zero OpenAI-compatible LLM server on Google Colab GPUs** — with automatic `L4 / A100 / G4` scaling, native OpenSSH tunneling (no VPS/FRP/Caddy), and first-class reasoning controls for **OpenCode**, **Pi**, and multi-agent orchestrators.
+**Scale-to-zero OpenAI-compatible LLM server on Google Colab GPUs** — with automatic `T4 / L4 / A100 / G4` scaling, native OpenSSH tunneling (no VPS/FRP/Caddy), and first-class reasoning controls for **OpenCode**, **Pi**, and multi-agent orchestrators.
 
 Works with **any Hugging Face GGUF model** via `llama.cpp`, with **`Qwen4-35B-A3B`** configured out of the box as the flagship preset.
 
@@ -18,12 +18,12 @@ Works with **any Hugging Face GGUF model** via `llama.cpp`, with **`Qwen4-35B-A3
 flowchart LR
     H["OpenCode / Pi / Agents"] -->|"OpenAI API\n(model + reasoning_effort)"| P["colab-serve\nLocal Proxy (127.0.0.1:8000)"]
     P --> S["Internal Auto-Scaler\n(Coalesce · Tiering · Promote · 10m Idle Reaper)"]
-    S -->|"Colab API: create / delete\ncolab ssh: setup and tunnel"| VM["Google Colab GPU VM\n(L4 · A100 · G4)"]
-    HF["Hugging Face Hub\n(GGUF via hf_transfer)"] -->|"~1-2 min fresh pull\nto local NVMe"| VM
+    S -->|"Colab API: create / delete\ncolab ssh: setup and tunnel"| VM["Google Colab GPU VM\n(T4 · L4 · A100 · G4)"]
+    HF["Hugging Face Hub\n(GGUF via huggingface_hub)"] -->|"~1-2 min fresh pull\nto local NVMe"| VM
     VM -->|"127.0.0.1:18080\nllama-server"| P
 ```
 
-Your coding harness never needs to know whether `L4`, `A100`, or `G4` is running underneath. It talks to a single standard OpenAI endpoint (`http://127.0.0.1:8000/v1`), chooses its **reasoning effort** and **context size**, and `colab-serve` transparently handles GPU allocation, scaling, tunneling, and idle teardown.
+Your coding harness never needs to know whether `T4`, `L4`, `A100`, or `G4` is running underneath. It talks to a single standard OpenAI endpoint (`http://127.0.0.1:8000/v1`), chooses its **reasoning effort** and **context size**, and `colab-serve` transparently handles GPU allocation, scaling, tunneling, and idle teardown.
 
 More detailed diagrams: [docs/model](docs/model/README.md).
 
@@ -40,12 +40,12 @@ More detailed diagrams: [docs/model](docs/model/README.md).
     | `1 – 6` | **A100 (40/80 GB)** | `UD-Q4_K_M` | `6 slots / 384K` |
     | `7+` | **G4 (96 GB RTX PRO 6000)** | `UD-Q4_K_M` | `8 slots / 512K` |
 
-    The total context is divided equally between the slots, so each request can use 64K here.
+    The total context is divided equally between the slots, so each request can use 64K here. The selection currently assumes more: `colab-serve plan` shows 128K for A100 and 256K for G4, and a prompt above 128K selects G4 although its slots are not larger ([#25](https://github.com/BurakErguvn/colab-serve/issues/25)).
   - **The default model does not start on L4.** Colab often has no free A100 or G4; requests then get a `503`. If that happens, use a preset that also runs on L4: `gpt-oss-20b` has been tested there; `devstral-small` and `gemma-4-12b` should fit as well.
-  - **Automatic fallback:** When Colab refuses a GPU, the other eligible tiers are tried, cheaper ones first. The refused tier is then skipped for a while.
-  - **Warm-session auto-promotion (Drain & Promote):** If a burst arrives that the running GPU has too few slots for, or a prompt that does not fit its per-request context, `colab-serve` queues new requests, drains in-flight ones, stops the running GPU, and requests a bigger one. The running GPU has to stop first, because Colab refused a second GPU in our tests. A long prompt only triggers this when a higher tier has a larger context per request; `max_tokens` never does.
+  - **Automatic fallback:** When Colab refuses a GPU, the next cheaper eligible tiers are tried, then the more expensive ones. The refused tier is then skipped for a while.
+  - **Warm-session auto-promotion (Drain & Promote):** If a burst arrives that the running GPU has too few slots for, or a prompt that does not fit its per-request context, `colab-serve` queues new requests, drains in-flight ones, stops the running GPU, and requests a bigger one. The running GPU has to stop first, because Colab refused a second GPU in our tests. An `L4` is only replaced because of load from 4 requests on (`COLAB_SERVE_PROMOTE_QUEUE_THRESHOLD`). A long prompt only triggers this when a higher tier has a larger context per request; `max_tokens` never does.
 - **Zero VPS / FRP / Caddy:** Uses official `google-colab-cli`'s `colab ssh --proxy-mode` as an OpenSSH `ProxyCommand` to forward remote `127.0.0.1:18080` directly to local `127.0.0.1:18080`.
-- **Fast Cold Start via Hugging Face + Prebuilt CUDA `llama-server`:** Pulls the matching Ubuntu CUDA release tarball from `ggml-org/llama.cpp` and downloads GGUF shards straight to Colab's local NVMe SSD using `hf_transfer` (about 2–4.5 min total cold start measured on L4, avoiding slow Google Drive FUSE random I/O).
+- **Fast Cold Start via Hugging Face + Prebuilt CUDA `llama-server`:** Pulls the matching Ubuntu CUDA release tarball from `ggml-org/llama.cpp` and downloads GGUF shards straight to Colab's local NVMe SSD using `huggingface_hub` (about 2–4.5 min total cold start measured on L4, avoiding slow Google Drive FUSE random I/O).
 - **First-Class Reasoning Controls (`Qwen4-35B-A3B`):** Supports `reasoning_effort` (`off`/`none`, `low`, `high`, `xhigh`), `preserve_thinking`, convenience model aliases (`qwen4-35b-a3b:low`, `:high`, `:xhigh`, `:off`), and automatic Qwen4 sampling defaults when not overridden by the client.
 - **Benchmarks:** Speed, coding score and compute-unit cost of the models we have run live are in [docs/benchmarks.md](docs/benchmarks.md).
 - **Any Hugging Face GGUF Model:** Swap to Llama, DeepSeek, Gemma, Mistral, or Qwen3/4 via CLI flags or `.env`.
