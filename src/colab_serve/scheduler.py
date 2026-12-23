@@ -1,4 +1,4 @@
-"""Dynamic Colab GPU runtime scheduler, burst coalescer, promoter, and idle reaper."""
+"""Dynamic Colab GPU runtime scheduler, burst coalescer, and idle reaper."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from colab_serve.colab_driver import (
     UsageSnapshot,
 )
 from colab_serve.config import GPUTierConfig, Settings
-from colab_serve.tier_selector import select_tier_for_demand
+from colab_serve.tier_selector import largest_slot_ctx, select_tier_for_demand
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +33,6 @@ class RuntimeState(str, enum.Enum):
     COALESCING = "coalescing"
     STARTING = "starting"
     READY = "ready"
-    PROMOTING = "promoting"
     STOPPING = "stopping"
 
 
@@ -45,13 +44,6 @@ class ActiveSession:
     tunnel: TunnelHandle
     started_at: float
     usage_at_start: UsageSnapshot | None = None
-
-    @property
-    def effective_max_ctx_per_slot(self) -> int:
-        if self.bootstrap.parallel_slots <= 0:
-            return self.tier.max_ctx_per_slot
-        per_slot = self.bootstrap.total_ctx // self.bootstrap.parallel_slots
-        return max(per_slot, self.tier.max_ctx_per_slot)
 
 
 @dataclass
@@ -74,7 +66,7 @@ class _Waiter:
     estimated_ctx: int
     event: asyncio.Event = field(default_factory=asyncio.Event)
     error: Exception | None = None
-    ready_status: dict[str, Any] | None = None  # set when a start or promotion woke the waiter
+    ready_status: dict[str, Any] | None = None  # set when a start woke the waiter
 
 
 @dataclass(eq=False)
@@ -124,7 +116,7 @@ class ActiveLease:
 
 
 class ColabRuntimeManager:
-    """Manages on-demand Colab GPU sessions with model-aware automatic scaling and idle teardown."""
+    """Manages on-demand Colab GPU sessions with model-aware GPU selection and idle teardown."""
 
     def __init__(self, settings: Settings, backend: RuntimeBackend) -> None:
         self._settings = settings
@@ -138,8 +130,6 @@ class ColabRuntimeManager:
 
         self._waiters: list[_Waiter] = []
         self._coalesce_early_event = asyncio.Event()
-        self._drained_event = asyncio.Event()
-        self._drained_event.set()
 
         self._transition_task: asyncio.Task[None] | None = None
         self._reaper_task: asyncio.Task[None] | None = None
@@ -148,7 +138,6 @@ class ColabRuntimeManager:
         self._search_failing = False
         self._generation: int = 0
         self._prewarm_generation: int = -1  # equals _generation while a prewarm's start runs
-        self._promotion_backoff_until: float = 0.0
 
         self._quota_blocked_until: dict[str, float] = {}
         self._history: list[SessionHistoryEntry] = []
@@ -204,7 +193,7 @@ class ColabRuntimeManager:
             if owned.abandoned:
                 raise self._shutdown_error()
             if not self._waiters and self._generation != self._prewarm_generation:
-                self._drop_transition(RuntimeState.STOPPED)
+                self._drop_transition()
                 raise ColabDriverError("Nobody needs this session any more.")
             await self._backend.create_session(name, tier.colab_gpu, tier.high_mem)
 
@@ -445,7 +434,7 @@ class ColabRuntimeManager:
             self._lock.release()
 
     def _interrupt(self) -> None:
-        """Fail every request, and abandon any start or promotion with its session.
+        """Fail every request, and abandon any start with its session.
 
         Runs without awaiting and without the lock, so whoever holds the lock cannot delay it.
         """
@@ -482,12 +471,11 @@ class ColabRuntimeManager:
             raise waiter.error
 
     def _leave(self, waiter: _Waiter) -> None:
-        """Take a call out of the queue, and drop the start or promotion that it was the reason for.
+        """Take a call out of the queue, and drop the start that it was the reason for.
 
         Runs without awaiting and without the lock, so whoever holds the lock cannot delay it.
-        Changing the state is safe: nobody awaits anything while holding the lock in COALESCING,
-        or in PROMOTING before the old session is detached. In STARTING, _begin_create() checks
-        whether anybody is left.
+        Changing the state is safe: nobody awaits anything while holding the lock in COALESCING.
+        In STARTING, _begin_create() checks whether anybody is left.
         """
         if waiter not in self._waiters:
             return  # already woken, or failed by a shutdown
@@ -495,17 +483,13 @@ class ColabRuntimeManager:
         if self._generation == self._prewarm_generation:
             return
         if self._state == RuntimeState.COALESCING and not self._waiters:
-            self._drop_transition(RuntimeState.STOPPED)
-        elif self._state == RuntimeState.PROMOTING and self._active is not None:
-            # The remaining calls decide again, as if they had just arrived.
-            self._drop_transition(RuntimeState.READY)
-            self._wake_all_waiters_locked(error=None)
+            self._drop_transition()
 
-    def _drop_transition(self, state: RuntimeState) -> None:
-        """End the running start or promotion because the calls that needed it have left."""
+    def _drop_transition(self) -> None:
+        """End the running start because the calls that needed it have left."""
         logger.info("Waiting requests have left; giving up %s.", self._state.value)
         self._generation += 1
-        self._state = state
+        self._state = RuntimeState.STOPPED
         if self._transition_task is not None:
             self._transition_task.cancel()
             self._transition_task = None
@@ -517,7 +501,7 @@ class ColabRuntimeManager:
         ).name
 
     def select_tier_name(self, concurrent_requests: int, max_required_ctx: int) -> str:
-        """Choose the smallest eligible GPU tier for the current model + demand."""
+        """Choose the GPU tier to request first for the current model and demand."""
         return select_tier_for_demand(
             self._settings.gpu_tiers,
             concurrent_requests=concurrent_requests,
@@ -538,86 +522,12 @@ class ColabRuntimeManager:
             time.monotonic() + self._settings.quota_cooldown_seconds
         )
 
-    def _next_higher_available_tier(self, current_tier: str, desired_tier: str) -> str | None:
-        cur_rank = TIER_RANK.get(current_tier, 0)
-        des_rank = TIER_RANK.get(desired_tier, 0)
-        if des_rank <= cur_rank:
-            return None
-
-        candidates = [
-            name
-            for name in self._settings.gpu_tiers
-            if cur_rank < TIER_RANK.get(name, 0) <= des_rank
-        ]
-        candidates.sort(key=lambda n: TIER_RANK.get(n, 0), reverse=True)
-        for candidate in candidates:
-            if not self._is_tier_quota_blocked(candidate):
-                return candidate
-        return None
-
-    @staticmethod
-    def _cheapest_fit(
-        tiers: dict[str, GPUTierConfig], concurrent_requests: int, required_ctx: int
-    ) -> str:
-        """Cheapest of the given tiers for this demand, or the top one if none is enough.
-
-        A length that no slot can hold counts as the largest slot among them, so that it does
-        not pull the choice to a more expensive tier that cannot hold it either.
-        """
-        largest_slot = max(t.max_ctx_per_slot for t in tiers.values())
-        return select_tier_for_demand(
-            tiers,
-            concurrent_requests=concurrent_requests,
-            max_required_ctx=min(required_ctx, largest_slot),
-        )
-
-    def _available_tiers_above(self, tier_name: str) -> dict[str, GPUTierConfig]:
-        rank = TIER_RANK.get(tier_name, 0)
-        return {
-            name: tier
-            for name, tier in self._settings.gpu_tiers.items()
-            if TIER_RANK.get(name, 0) > rank and not self._is_tier_quota_blocked(name)
-        }
-
-    def _needs_promotion(self, active: ActiveSession, estimated_ctx: int) -> str | None:
-        """Return the tier to promote to, or None to serve the request on the active GPU."""
-        total_demand = self._in_flight + len(self._waiters) + 1
-        active_slot = active.effective_max_ctx_per_slot
-
-        # Stopping the GPU for a long prompt only helps if the next one has larger slots.
-        if estimated_ctx > active_slot:
-            larger = {
-                name: tier
-                for name, tier in self._available_tiers_above(active.tier.name).items()
-                if tier.max_ctx_per_slot > active_slot
-            }
-            if larger:
-                return self._cheapest_fit(larger, total_demand, estimated_ctx)
-
-        if active.tier.name == "L4":
-            needs_slots = total_demand >= self._settings.promote_queue_threshold
-        else:
-            needs_slots = total_demand > active.bootstrap.parallel_slots
-
-        if not needs_slots or time.monotonic() < self._promotion_backoff_until:
-            return None
-        # Only concurrency counts here: a prompt that does not fit counts as one that fills a slot.
-        desired_by_demand = self.select_tier_name(total_demand, min(estimated_ctx, active_slot))
-        return self._next_higher_available_tier(active.tier.name, desired_by_demand)
-
-    def _promotion_target(self, initial_target: str) -> str:
-        """Raise, but never lower, a promotion target to suit the requests that wait for it."""
-        tiers = {
-            initial_target: self._settings.gpu_tiers[initial_target],
-            **self._available_tiers_above(initial_target),
-        }
-        max_ctx = max((w.estimated_ctx for w in self._waiters), default=8192)
-        return self._cheapest_fit(tiers, max(1, len(self._waiters)), max_ctx)
-
     async def acquire(self, estimated_ctx: int = 8192) -> ActiveLease:
-        """Acquire a lease to a ready Colab runtime, starting or promoting if needed.
+        """Acquire a lease to a ready Colab runtime, starting one if there is none.
 
-        `estimated_ctx` is the smallest slot context that fits the request, reply room included.
+        A running GPU takes every request, whatever its size: llama-server queues those that find
+        no free slot, and rejects a prompt that does not fit. `estimated_ctx` is the smallest slot
+        context that fits the request, reply room included; it only matters for a new GPU.
         """
         highest_tier = self._highest_eligible_tier()
         epoch = self._shutdown_epoch
@@ -626,26 +536,13 @@ class ColabRuntimeManager:
             waiter: _Waiter | None = None
             async with self._request_lock(epoch):
                 if self._state == RuntimeState.READY and self._active is not None:
-                    promote_target = self._needs_promotion(self._active, estimated_ctx)
-                    if promote_target is not None:
-                        waiter = _Waiter(estimated_ctx=estimated_ctx)
-                        self._waiters.append(waiter)
-                        self._state = RuntimeState.PROMOTING
-                        self._generation += 1
-                        gen = self._generation
-                        self._transition_task = self._spawn(
-                            self._run_drain_and_promote(promote_target, gen),
-                            name="colab-serve-promote",
-                        )
-                    else:
-                        if not self._active.tunnel.is_alive:
-                            if not await self._reconnect_tunnel_locked(self._active, epoch):
-                                continue
+                    if not self._active.tunnel.is_alive:
+                        if not await self._reconnect_tunnel_locked(self._active, epoch):
+                            continue
 
-                        self._in_flight += 1
-                        self._drained_event.clear()
-                        self._last_activity = time.monotonic()
-                        return ActiveLease(self, self._active)
+                    self._in_flight += 1
+                    self._last_activity = time.monotonic()
+                    return ActiveLease(self, self._active)
 
                 elif self._state == RuntimeState.STOPPED:
                     waiter = _Waiter(estimated_ctx=estimated_ctx)
@@ -653,7 +550,7 @@ class ColabRuntimeManager:
                     self._state = RuntimeState.COALESCING
                     self._coalesce_early_event.clear()
                     # Short-circuit coalescing immediately if already at highest eligible tier
-                    if self.select_tier_name(len(self._waiters), estimated_ctx) == highest_tier:
+                    if self.select_tier_name(1, estimated_ctx) == highest_tier:
                         self._coalesce_early_event.set()
                     self._generation += 1
                     gen = self._generation
@@ -666,14 +563,10 @@ class ColabRuntimeManager:
                     waiter = _Waiter(estimated_ctx=estimated_ctx)
                     self._waiters.append(waiter)
                     max_ctx = max(w.estimated_ctx for w in self._waiters)
-                    if self.select_tier_name(len(self._waiters), max_ctx) == highest_tier:
+                    if self.select_tier_name(1, max_ctx) == highest_tier:
                         self._coalesce_early_event.set()
 
-                elif self._state in {
-                    RuntimeState.STARTING,
-                    RuntimeState.PROMOTING,
-                    RuntimeState.STOPPING,
-                }:
+                elif self._state in {RuntimeState.STARTING, RuntimeState.STOPPING}:
                     waiter = _Waiter(estimated_ctx=estimated_ctx)
                     self._waiters.append(waiter)
 
@@ -714,8 +607,6 @@ class ColabRuntimeManager:
         async with self._lock:
             self._in_flight = max(0, self._in_flight - 1)
             self._last_activity = time.monotonic()
-            if self._in_flight == 0:
-                self._drained_event.set()
 
     def _wake_all_waiters_locked(self, error: Exception | None = None) -> None:
         for waiter in self._waiters:
@@ -737,9 +628,10 @@ class ColabRuntimeManager:
             async with self._lock:
                 if gen != self._generation or self._state != RuntimeState.COALESCING:
                     return
-                count = max(1, len(self._waiters))
+                count = len(self._waiters)
                 max_ctx = max((w.estimated_ctx for w in self._waiters), default=8192)
-                desired_tier = self.select_tier_name(count, max_ctx)
+                # Their number does not count: what exceeds the slots waits in llama-server.
+                desired_tier = self.select_tier_name(1, max_ctx)
                 self._state = RuntimeState.STARTING
 
             logger.info(
@@ -752,71 +644,18 @@ class ColabRuntimeManager:
         except Exception as exc:
             await self._fail_transition("Cold-start provisioning", exc, gen)
 
-    async def _run_drain_and_promote(self, initial_target: str, gen: int) -> None:
+    async def _run_prewarm(self, target_tier: str, context: int, gen: int) -> None:
         try:
-            logger.info(
-                "Promoting runtime to %s; waiting for %d in-flight request(s) to drain...",
-                initial_target,
-                self._in_flight,
-            )
-            try:
-                await asyncio.wait_for(
-                    self._drained_event.wait(),
-                    timeout=self._settings.drain_timeout_seconds,
-                )
-            except asyncio.TimeoutError:
-                async with self._lock:
-                    if (
-                        gen == self._generation
-                        and self._active is not None
-                        and self._in_flight > 0
-                    ):
-                        logger.warning(
-                            "Drain timed out after %.1fs with %d in-flight; aborting promotion "
-                            "to %s and keeping %s active.",
-                            self._settings.drain_timeout_seconds,
-                            self._in_flight,
-                            initial_target,
-                            self._active.session_name,
-                        )
-                        self._promotion_backoff_until = (
-                            time.monotonic() + self._settings.drain_timeout_seconds
-                        )
-                        self._state = RuntimeState.READY
-                        self._last_activity = time.monotonic()
-                        self._wake_all_waiters_locked(error=None)
-                        return
-
-            async with self._lock:
-                if gen != self._generation:
-                    return
-                if self._in_flight > 0 and self._active is not None:
-                    self._promotion_backoff_until = (
-                        time.monotonic() + self._settings.drain_timeout_seconds
-                    )
-                    self._state = RuntimeState.READY
-                    self._wake_all_waiters_locked(error=None)
-                    return
-                await self._stop_active_locked(reason=f"promote_to_{initial_target}")
-                target = self._promotion_target(initial_target)
-                self._state = RuntimeState.STARTING
-
-            await self._provision_and_activate(target, gen)
-        except Exception as exc:
-            await self._fail_transition("Promotion", exc, gen)
-
-    async def _run_prewarm(self, target_tier: str, gen: int) -> None:
-        try:
-            async with self._lock:
-                await self._stop_active_locked(reason=f"prewarm_{target_tier}")
-            await self._provision_and_activate(target_tier, gen)
+            await self._provision_and_activate(target_tier, gen, context)
         except Exception as exc:
             await self._fail_transition("Prewarm", exc, gen)
 
-    async def _provision_and_activate(self, desired_tier: str, gen: int) -> None:
+    async def _provision_and_activate(
+        self, desired_tier: str, gen: int, prewarm_ctx: int = 0
+    ) -> None:
         owned = await self._recover_orphan()
         if owned is None:
-            owned = await self._provision_with_fallback(desired_tier, gen)
+            owned = await self._provision_with_fallback(desired_tier, gen, prewarm_ctx)
         await self._activate(owned, gen)
 
     async def _activate(self, owned: _OwnedSession, gen: int) -> None:
@@ -829,8 +668,6 @@ class ColabRuntimeManager:
             self._last_activity = time.monotonic()
             waiters = list(self._waiters)
             self._wake_all_waiters_locked(error=None)
-            if owned.orphan is not None:
-                return  # chosen for no request, so each one checks whether it is large enough
             status = self.get_status()
             for waiter in waiters:
                 waiter.ready_status = status
@@ -845,11 +682,20 @@ class ColabRuntimeManager:
                 self._state = RuntimeState.STOPPED
                 self._wake_all_waiters_locked(error=exc)
 
-    async def _provision_with_fallback(self, desired_tier_name: str, gen: int) -> _OwnedSession:
+    async def _provision_with_fallback(
+        self, desired_tier_name: str, gen: int, prewarm_ctx: int
+    ) -> _OwnedSession:
         tier_cfg = self._settings.gpu_tiers[desired_tier_name]
         chain = [desired_tier_name] + [
             t for t in tier_cfg.fallback_tiers if t in self._settings.gpu_tiers
         ]
+        # The GPU that starts is never replaced, so those too small for the longest prompt that
+        # waits come last. If the estimate fits none, the largest slots are the best chance.
+        # The context of the prewarm that began this start counts even if its caller has left.
+        tiers = self._settings.gpu_tiers
+        longest = max([prewarm_ctx, *(w.estimated_ctx for w in self._waiters)])
+        required_ctx = min(longest, largest_slot_ctx(tiers))
+        chain.sort(key=lambda t: tiers[t].max_ctx_per_slot < required_ctx)
 
         non_blocked = [t for t in chain if not self._is_tier_quota_blocked(t)]
         ordered = non_blocked if non_blocked else chain
@@ -1002,53 +848,41 @@ class ColabRuntimeManager:
                 logger.exception("Idle reaper error: %s", exc)
 
     async def prewarm(self, agents: int = 1, context: int = 65536) -> dict[str, Any]:
-        """Optional pre-warm endpoint for orchestrators that know load ahead of time."""
-        target_tier = self.select_tier_name(max(1, agents), max(1024, context))
+        """Optional pre-warm endpoint for orchestrators that know load ahead of time.
+
+        Starts a GPU for this load if there is none. One that runs or starts already is kept,
+        whatever its size.
+        """
+        context = max(1024, context)
         epoch = self._shutdown_epoch
 
         while True:
-            started = False
             async with self._request_lock(epoch):
                 if self._state == RuntimeState.READY and self._active is not None:
-                    if TIER_RANK.get(self._active.tier.name, 0) >= TIER_RANK.get(target_tier, 0):
-                        self._last_activity = time.monotonic()
-                        return self.get_status()
-                    started = True
-                    self._generation += 1
-                    if self._in_flight > 0:
-                        self._state = RuntimeState.PROMOTING
-                        self._transition_task = self._spawn(
-                            self._run_drain_and_promote(target_tier, self._generation),
-                            name="colab-serve-prewarm-promote",
-                        )
-                    else:
-                        self._state = RuntimeState.STARTING
-                        self._transition_task = self._spawn(
-                            self._run_prewarm(target_tier, self._generation),
-                            name="colab-serve-prewarm",
-                        )
-                elif self._state not in {
+                    self._last_activity = time.monotonic()
+                    return self.get_status()
+                if self._state not in {
                     RuntimeState.COALESCING,
                     RuntimeState.STARTING,
-                    RuntimeState.PROMOTING,
                     RuntimeState.STOPPING,
                 }:
-                    started = True
                     self._generation += 1
-                    self._state = RuntimeState.STARTING
-                    self._transition_task = self._spawn(
-                        self._run_prewarm(target_tier, self._generation),
-                        name="colab-serve-prewarm",
-                    )
-                if started:
                     # Asked for ahead of any request, so it goes on even if every caller leaves.
                     self._prewarm_generation = self._generation
-                waiter = _Waiter(estimated_ctx=max(1024, context))
+                    self._state = RuntimeState.STARTING
+                    self._transition_task = self._spawn(
+                        self._run_prewarm(
+                            self.select_tier_name(max(1, agents), context),
+                            context,
+                            self._generation,
+                        ),
+                        name="colab-serve-prewarm",
+                    )
+                waiter = _Waiter(estimated_ctx=context)
                 self._waiters.append(waiter)
 
             await self._wait_for_gpu(waiter)
-            if started and waiter.ready_status is not None:
-                # Done even if only a smaller tier was available; do not start a second GPU.
+            if waiter.ready_status is not None:
                 self._raise_if_shut_down(epoch)
                 return waiter.ready_status
 

@@ -29,12 +29,16 @@ class GPUTierConfig(BaseModel):
     quant: str
     parallel_slots: int
     total_ctx: int
-    max_ctx_per_slot: int
     offload_engram_cpu: bool = True
     kv_cache_type: str = "q8_0"
     fallback_tiers: list[str] = Field(default_factory=list)
     rank: int = 0
     est_cu_per_hour: float = 0.0
+
+    @property
+    def max_ctx_per_slot(self) -> int:
+        """Context of one request: llama-server divides the total equally among the slots."""
+        return self.total_ctx // self.parallel_slots
 
 
 class Settings(BaseSettings):
@@ -53,8 +57,6 @@ class Settings(BaseSettings):
 
     idle_timeout_seconds: float = 600.0
     burst_coalesce_seconds: float = 2.5
-    promote_queue_threshold: int = 4
-    drain_timeout_seconds: float = 120.0
     quota_cooldown_seconds: float = 900.0
     allocation_timeout_seconds: float | None = 180.0
 
@@ -138,7 +140,13 @@ class Settings(BaseSettings):
             self.enable_engram_offload = profile.engram_offload_tensor is not None
 
         if "gpu_tiers" not in explicit or not self.gpu_tiers:
-            self.gpu_tiers = build_tiers_for_profile(profile, quant_override=self.default_quant)
+            self.gpu_tiers = build_tiers_for_profile(
+                profile,
+                quant_override=self.default_quant,
+                # Measured with this file only, and with the Engram table in host RAM.
+                allow_measured_l4=self.enable_engram_offload
+                and self.hf_repo.strip().lower() == profile.hf_repo.lower(),
+            )
 
     @property
     def model_profile(self) -> ModelProfile:

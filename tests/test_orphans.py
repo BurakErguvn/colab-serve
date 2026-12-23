@@ -100,13 +100,13 @@ async def test_requests_wait_for_a_running_search_or_adoption(step):
     await m.shutdown()
 
 
-async def test_prewarm_replaces_an_adopted_gpu_that_is_too_small():
+async def test_prewarm_keeps_an_adopted_gpu_that_is_too_small():
     b, m = make()
     b.add("o1", L4)
     status = await within(1, m.prewarm(agents=4, context=32768))
-    assert status["active_session"]["tier"] == "A100"
-    assert b.calls.count(("stop", "o1")) == 1
-    assert b.n("create") == len(b.server) == 1
+    assert status["active_session"]["session_name"] == "o1"
+    assert status["active_session"]["tier"] == "L4"
+    assert (b.n("create"), b.n("stop")) == (0, 0)
     await m.shutdown()
 
 
@@ -218,28 +218,6 @@ async def test_new_session_waits_for_the_stops_after_a_failed_adoption(started):
     lease = await within(1, request)
     assert b.server == {lease.session_name}
     assert (b.n("reconnect"), b.n("stop"), b.n("create")) == (1, 2, 1)
-    await m.shutdown()
-
-
-@pytest.mark.parametrize("tier", [None, A100])
-async def test_promotion_looks_for_orphans_before_it_creates(tier):
-    b, m = make()
-    lease = await within(1, m.acquire())
-    assert lease.tier_name == "L4"
-    request = asyncio.create_task(m.prewarm(agents=4, context=32768))
-    await eventually(lambda: m.state == RuntimeState.PROMOTING)
-    b.add("o1", tier)
-    await lease.release()
-    status = await within(1, request)
-    assert status["active_session"]["tier"] == "A100"
-    assert b.server == {status["active_session"]["session_name"]}
-    if tier is None:
-        assert b.n("create") == 2
-        creates = [i for i, call in enumerate(b.calls) if call[0] == "create"]
-        assert b.calls.index(("stopped", "o1")) < creates[1]
-    else:
-        assert b.server == {"o1"}
-        assert b.n("create") == 1
     await m.shutdown()
 
 

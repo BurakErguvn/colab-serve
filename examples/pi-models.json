@@ -10,8 +10,8 @@
           "name": "Qwen4-35B-A3B (Default High)",
           "reasoning": true,
           "input": ["text"],
-          "contextWindow": 131072,
-          "maxTokens": 32768
+          "contextWindow": 65536,
+          "maxTokens": 16384
         },
         {
           "id": "qwen4-35b-a3b:low",
@@ -26,8 +26,8 @@
           "name": "Qwen4-35B-A3B (XHigh Reasoning)",
           "reasoning": true,
           "input": ["text"],
-          "contextWindow": 262144,
-          "maxTokens": 32768
+          "contextWindow": 65536,
+          "maxTokens": 16384
         },
         {
           "id": "qwen4-35b-a3b:off",

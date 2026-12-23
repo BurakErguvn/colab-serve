@@ -28,28 +28,27 @@ def test_all_12_presets_build_valid_tiers():
 
     # Verify upward fallback on cheapest tier when A100 hits temporary 503 capacity
     qwen_tiers = build_tiers_for_profile(MODEL_PRESETS["qwen4-35b-a3b"])
-    assert list(qwen_tiers.keys()) == ["A100", "G4"]
-    assert qwen_tiers["A100"].fallback_tiers == ["G4"]
-    assert qwen_tiers["G4"].fallback_tiers == ["A100"]
+    assert list(qwen_tiers.keys()) == ["L4", "A100", "G4"]
+    assert qwen_tiers["L4"].fallback_tiers == ["A100", "G4"]
+    assert qwen_tiers["A100"].fallback_tiers == ["L4", "G4"]
+    assert qwen_tiers["G4"].fallback_tiers == ["A100", "L4"]
 
 
 def test_qwen4_default_tier_progression():
     settings = Settings(preset="qwen4-35b-a3b")
     tiers = settings.gpu_tiers
-    assert list(tiers.keys()) == ["A100", "G4"]
+    assert list(tiers.keys()) == ["L4", "A100", "G4"]
     assert "T4" not in tiers
-    assert "L4" not in tiers
 
-    assert select_tier_for_demand(tiers, 1, 32768) == "A100"
-    assert select_tier_for_demand(tiers, 2, 131072) == "A100"
+    assert select_tier_for_demand(tiers, 1, 32768) == "L4"
+    assert select_tier_for_demand(tiers, 2, 131072) == "L4"
     assert select_tier_for_demand(tiers, 4, 65536) == "A100"
     assert select_tier_for_demand(tiers, 8, 65536) == "G4"
-    assert select_tier_for_demand(tiers, 1, 200_000) == "G4"
+    assert select_tier_for_demand(tiers, 1, 200_000) == "L4"
 
 
 def test_borderline_l4_models_route_to_a100_first():
     for preset_id in (
-        "qwen4-35b-a3b",
         "qwen3.6-35b-a3b",
         "qwen3-coder-30b",
         "glm-4.7-flash",
@@ -58,7 +57,7 @@ def test_borderline_l4_models_route_to_a100_first():
     ):
         tiers = build_tiers_for_profile(MODEL_PRESETS[preset_id])
         assert list(tiers.keys()) == ["A100", "G4"], f"{preset_id} should skip cramped L4"
-        assert tiers["A100"].max_ctx_per_slot >= 131072
+        assert tiers["A100"].max_ctx_per_slot == 65536
 
 
 def test_compact_models_use_t4_and_scale_up():
@@ -66,7 +65,7 @@ def test_compact_models_use_t4_and_scale_up():
         settings = Settings(preset=preset_id)
         tiers = settings.gpu_tiers
         assert list(tiers.keys()) == ["T4", "L4", "A100", "G4"]
-        assert select_tier_for_demand(tiers, 1, 32768) == "T4"
+        assert select_tier_for_demand(tiers, 1, 32768) == "L4"
         assert select_tier_for_demand(tiers, 4, 65536) in {"L4", "A100"}
         assert select_tier_for_demand(tiers, 8, 65536) == "G4"
 
@@ -128,14 +127,14 @@ def test_custom_unknown_hf_gguf_auto_infers_tiers():
     )
     assert list(llama70.gpu_tiers.keys()) == ["G4"]
 
-    # Small 7B model at Q4 (~4.1 GB) -> starts on T4
+    # Small 7B model at Q4 (~4.1 GB) -> fits on T4, but L4 is requested first
     tiny7 = Settings(
         hf_repo="someone/TinyCoder-7B-Instruct-GGUF",
         model_id="tinycoder-7b",
         default_quant="Q4_K_M",
     )
     assert "T4" in tiny7.gpu_tiers
-    assert select_tier_for_demand(tiny7.gpu_tiers, 1, 32768) == "T4"
+    assert select_tier_for_demand(tiny7.gpu_tiers, 1, 32768) == "L4"
 
     # MoE 30B-A3B custom repo (~17.4 GB) -> skips cramped T4/L4, starts on A100
     moe30 = resolve_model_profile(

@@ -1,4 +1,4 @@
-"""Tests for ColabRuntimeManager: coalescing, tier selection, fallback, promotion, idle reaper, cleanup."""
+"""Tests for ColabRuntimeManager: coalescing, tier selection, fallback, idle reaper, cleanup."""
 
 from __future__ import annotations
 
@@ -95,30 +95,28 @@ def _fast_settings(**overrides) -> Settings:
     defaults = dict(
         burst_coalesce_seconds=0.05,
         idle_timeout_seconds=0.25,
-        promote_queue_threshold=3,
-        drain_timeout_seconds=2.0,
         quota_cooldown_seconds=60.0,
     )
     defaults.update(overrides)
     return Settings(**defaults)
 
 
-async def test_cold_start_single_request_picks_a100():
+async def test_cold_start_single_request_picks_l4():
     backend = FakeRuntimeBackend()
     mgr = ColabRuntimeManager(_fast_settings(), backend)
 
     async with await mgr.acquire(estimated_ctx=16384) as lease:
-        assert lease.tier_name == "A100"
+        assert lease.tier_name == "L4"
         assert mgr.state == RuntimeState.READY
         assert mgr.in_flight == 1
 
     assert mgr.in_flight == 0
     assert len(backend.created) == 1
-    assert backend.created[0][1] == "A100"
+    assert backend.created[0][1] == "L4"
     await mgr.shutdown()
 
 
-async def test_cold_start_4_concurrent_requests_coalesce_to_a100():
+async def test_cold_start_4_concurrent_requests_coalesce_to_l4():
     backend = FakeRuntimeBackend()
     mgr = ColabRuntimeManager(_fast_settings(burst_coalesce_seconds=0.08), backend)
 
@@ -127,13 +125,13 @@ async def test_cold_start_4_concurrent_requests_coalesce_to_a100():
             return lease.tier_name
 
     tiers = await asyncio.gather(*(worker() for _ in range(4)))
-    assert tiers == ["A100", "A100", "A100", "A100"]
+    assert tiers == ["L4", "L4", "L4", "L4"]
     assert len(backend.created) == 1
-    assert backend.created[0][1] == "A100"
+    assert backend.created[0][1] == "L4"
     await mgr.shutdown()
 
 
-async def test_cold_start_8_concurrent_requests_coalesce_to_g4():
+async def test_cold_start_8_concurrent_requests_coalesce_to_l4():
     backend = FakeRuntimeBackend()
     mgr = ColabRuntimeManager(_fast_settings(burst_coalesce_seconds=0.2), backend)
 
@@ -142,9 +140,9 @@ async def test_cold_start_8_concurrent_requests_coalesce_to_g4():
             return lease.tier_name
 
     tiers = await asyncio.gather(*(worker() for _ in range(8)))
-    assert all(t == "G4" for t in tiers)
+    assert all(t == "L4" for t in tiers)
     assert len(backend.created) == 1
-    assert backend.created[0][1] == "G4"
+    assert backend.created[0][1] == "L4"
     await mgr.shutdown()
 
 
@@ -152,8 +150,9 @@ async def test_quota_fallback_chain_g4_to_a100_to_l4():
     backend = FakeRuntimeBackend(quota_fail_gpus={"G4", "A100"})
     mgr = ColabRuntimeManager(_fast_settings(preset="devstral-small"), backend)
 
-    async with await mgr.acquire(estimated_ctx=200_000) as lease:
-        assert lease.tier_name == "L4"
+    status = await mgr.prewarm(agents=8)
+    assert status["active_session"]["tier"] == "L4"
+    assert set(mgr._quota_blocked_until) == {"G4", "A100"}
 
     assert len(backend.created) == 1
     assert backend.created[0][1] == "L4"
@@ -161,7 +160,7 @@ async def test_quota_fallback_chain_g4_to_a100_to_l4():
 
 
 async def test_qwen4_a100_quota_falls_back_upward_to_g4():
-    backend = FakeRuntimeBackend(quota_fail_gpus={"A100"})
+    backend = FakeRuntimeBackend(quota_fail_gpus={"L4", "A100"})
     mgr = ColabRuntimeManager(_fast_settings(preset="qwen4-35b-a3b"), backend)
 
     async with await mgr.acquire(estimated_ctx=65536) as lease:
@@ -169,36 +168,6 @@ async def test_qwen4_a100_quota_falls_back_upward_to_g4():
 
     assert len(backend.created) == 1
     assert backend.created[0][1] == "G4"
-    await mgr.shutdown()
-
-
-async def test_warm_l4_promotes_on_burst_after_draining():
-    backend = FakeRuntimeBackend()
-    mgr = ColabRuntimeManager(
-        _fast_settings(preset="devstral-small", promote_queue_threshold=3), backend
-    )
-
-    lease1 = await mgr.acquire(estimated_ctx=16384)
-    lease2 = await mgr.acquire(estimated_ctx=16384)
-    assert lease1.tier_name == "L4"
-    assert lease2.tier_name == "L4"
-
-    async def third_agent():
-        async with await mgr.acquire(estimated_ctx=16384) as lease:
-            return lease.tier_name
-
-    task3 = asyncio.create_task(third_agent())
-    await asyncio.sleep(0.03)
-    assert mgr.state == RuntimeState.PROMOTING
-
-    await lease1.release()
-    await lease2.release()
-
-    promoted_tier = await task3
-    assert promoted_tier == "A100"
-    assert len(backend.stopped) == 1
-    assert mgr.active_session is not None
-    assert mgr.active_session.tier.name == "A100"
     await mgr.shutdown()
 
 
@@ -258,57 +227,4 @@ async def test_prewarm_waits_for_inflight_cold_start_without_duplicate_provision
     assert status["state"] == "ready"
     assert len(backend.created) == 1
     await lease.release()
-    await mgr.shutdown()
-
-
-async def test_prewarm_respects_inflight_requests_by_promoting_instead_of_killing():
-    backend = FakeRuntimeBackend()
-    mgr = ColabRuntimeManager(_fast_settings(preset="devstral-small"), backend)
-
-    lease = await mgr.acquire(estimated_ctx=16384)
-    assert lease.tier_name == "L4"
-
-    prewarm_task = asyncio.create_task(mgr.prewarm(agents=4, context=32768))
-    await asyncio.sleep(0.03)
-    assert mgr.state == RuntimeState.PROMOTING
-    assert len(backend.stopped) == 0  # did not kill L4 while lease is in flight
-
-    await lease.release()
-    status = await prewarm_task
-    assert status["state"] == "ready"
-    assert status["active_session"]["tier"] == "A100"
-    assert len(backend.stopped) == 1
-    await mgr.shutdown()
-
-
-async def test_promotion_aborts_cleanly_on_drain_timeout_without_killing_active_session():
-    backend = FakeRuntimeBackend()
-    mgr = ColabRuntimeManager(
-        _fast_settings(preset="devstral-small", promote_queue_threshold=3, drain_timeout_seconds=0.08),
-        backend,
-    )
-
-    lease1 = await mgr.acquire(estimated_ctx=16384)
-    lease2 = await mgr.acquire(estimated_ctx=16384)
-    assert lease1.tier_name == "L4"
-    assert lease2.tier_name == "L4"
-
-    async def third_agent():
-        async with await mgr.acquire(estimated_ctx=16384) as lease:
-            return lease.tier_name
-
-    task3 = asyncio.create_task(third_agent())
-    await asyncio.sleep(0.03)
-    assert mgr.state == RuntimeState.PROMOTING
-
-    # Keep leases held past drain_timeout_seconds; promotion must abort cleanly
-    tier3 = await task3
-    assert tier3 == "L4"
-    assert mgr.state == RuntimeState.READY
-    assert len(backend.stopped) == 0
-    assert mgr.active_session is not None
-    assert mgr.active_session.tier.name == "L4"
-
-    await lease1.release()
-    await lease2.release()
     await mgr.shutdown()

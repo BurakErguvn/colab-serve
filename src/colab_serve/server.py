@@ -24,8 +24,10 @@ from colab_serve.models import (
     build_public_models,
     normalize_chat_payload,
     normalize_completion_payload,
+    too_long_error,
 )
 from colab_serve.scheduler import ActiveLease, ColabRuntimeManager
+from colab_serve.tier_selector import largest_slot_ctx
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +37,7 @@ _EVENT_ENDS = (b"\n\n", b"\r\n\r\n")
 
 class PrewarmRequest(BaseModel):
     agents: int = Field(default=1, ge=1, le=32)
-    context: int = Field(default=65536, ge=1024, le=1048576)
+    context: int = Field(default=65536, ge=1024)
 
 
 async def _next_item(output: asyncio.Queue[Any], deadline: float | None) -> Any:
@@ -175,7 +177,7 @@ def create_app(
     app = FastAPI(
         title="colab-serve",
         version=__version__,
-        description="Scale-to-zero OpenAI-compatible LLM server on Google Colab GPUs with automatic L4/A100/G4 scaling.",
+        description="Scale-to-zero OpenAI-compatible LLM server on Google Colab GPUs with automatic GPU selection.",
         lifespan=lifespan,
     )
 
@@ -281,6 +283,9 @@ def create_app(
         upstream_payload: dict[str, Any],
         estimated_ctx: int,
     ) -> Response:
+        if (error := too_long_error(upstream_payload, estimated_ctx, cfg)) is not None:
+            return JSONResponse(error, status_code=400)
+
         http_client: httpx.AsyncClient = request.app.state.http_client
         output: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
         args = (http_client, endpoint_path, upstream_payload, estimated_ctx)
@@ -404,8 +409,18 @@ def create_app(
 
     @app.post("/admin/prewarm", dependencies=[Depends(verify_api_key)])
     async def admin_prewarm(body: PrewarmRequest) -> JSONResponse:
+        slot_ctx = largest_slot_ctx(cfg.gpu_tiers)
+        context = body.context
+        if "context" not in body.model_fields_set:
+            context = min(context, slot_ctx)
+        if context > slot_ctx:
+            raise HTTPException(
+                status_code=400,
+                detail=f"No GPU that can run this model has room for {context} tokens per request; "
+                f"the largest context is {slot_ctx}",
+            )
         try:
-            status = await manager.prewarm(agents=body.agents, context=body.context)
+            status = await manager.prewarm(agents=body.agents, context=context)
             return JSONResponse(status)
         except ColabDriverError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc

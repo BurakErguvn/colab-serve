@@ -32,10 +32,21 @@ def _effective_weights_gb(profile: ModelProfile, quant: str) -> float:
     return round(profile.vram_weights_gb * (target_bpp / default_bpp), 2)
 
 
+def _is_measured_on_l4(profile: ModelProfile, quant: str) -> bool:
+    """Whether `quant` is the file measured on an L4, or certainly smaller than that."""
+    if not profile.measured_on_l4 or profile.compact_quant is None:
+        return False
+    measured = profile.compact_quant.upper()
+    return quant.upper() in {measured, measured.removeprefix("UD-")} or (
+        quant_bytes_per_param(quant) < quant_bytes_per_param(measured)
+    )
+
+
 def compute_gpu_tier_config(
     profile: ModelProfile,
     gpu: GPUHardwareSpec,
     quant_override: str | None = None,
+    allow_measured_l4: bool = True,
 ) -> GPUTierConfig | None:
     """Compute a safe, bandwidth- and VRAM-balanced GPUTierConfig for (profile, gpu).
 
@@ -61,9 +72,14 @@ def compute_gpu_tier_config(
     activation_headroom_gb = 1.4 if gpu.usable_vram_gb <= 24.0 else 2.2
     free_vram_gb = gpu.usable_vram_gb - vram_for_weights - activation_headroom_gb
 
-    # Skip cramped L4 allocations (tight VRAM headroom or forced CPU table offload)
-    # so research/agentic workloads start on A100+ with full Q4 quality and 128K+ context.
-    if gpu.name == "L4" and (free_vram_gb < L4_MIN_FREE_VRAM_GB or offload_engram_cpu):
+    # Skip cramped L4 allocations (tight VRAM headroom or forced CPU table offload), so that
+    # models which were never measured there start on A100+ with full Q4 quality.
+    measured_l4 = gpu.name == "L4" and allow_measured_l4 and _is_measured_on_l4(profile, quant)
+    if (
+        gpu.name == "L4"
+        and not measured_l4
+        and (free_vram_gb < L4_MIN_FREE_VRAM_GB or offload_engram_cpu)
+    ):
         return None
 
     # Check minimum viable 16K context fit
@@ -89,13 +105,14 @@ def compute_gpu_tier_config(
     target_slot_ctx = 32768 if gpu.name == "T4" else 65536
     vram_slots = max(1, vram_token_budget // target_slot_ctx)
 
-    # Extra tightness guard on low-VRAM cards when free headroom is narrow
-    if gpu.name == "L4" and free_vram_gb < 4.5:
+    # Extra tightness guard on low-VRAM cards when free headroom is narrow. A smaller quant of a
+    # measured model keeps the measured layout as well.
+    if measured_l4 or (gpu.name == "L4" and free_vram_gb < 4.5):
         vram_slots = min(vram_slots, 2)
 
     parallel_slots = max(1, min(bw_slots, vram_slots, gpu.max_slots_cap))
 
-    # Cap total_ctx to practical per-slot ceilings and native context
+    # The pool is at least what a single request can use: practical ceiling and native context
     if gpu.name == "T4":
         tier_slot_cap = 65536
     elif gpu.name == "L4":
@@ -105,15 +122,15 @@ def compute_gpu_tier_config(
     else:
         tier_slot_cap = MAX_PER_SLOT_CTX
 
-    max_ctx_per_slot = min(tier_slot_cap, profile.max_native_ctx, vram_token_budget)
-    max_ctx_per_slot = max(MIN_VIABLE_CTX_TOKENS, _round_down_ctx(max_ctx_per_slot))
+    min_total_ctx = min(tier_slot_cap, profile.max_native_ctx, vram_token_budget)
+    min_total_ctx = max(MIN_VIABLE_CTX_TOKENS, _round_down_ctx(min_total_ctx))
 
     desired_total_ctx = min(
         vram_token_budget,
-        parallel_slots * 65536 if parallel_slots >= 2 else max_ctx_per_slot,
+        parallel_slots * 65536 if parallel_slots >= 2 else min_total_ctx,
         MAX_TOTAL_CTX_POOL,
     )
-    total_ctx = max(max_ctx_per_slot, _round_down_ctx(desired_total_ctx))
+    total_ctx = max(min_total_ctx, _round_down_ctx(desired_total_ctx))
     total_ctx = min(total_ctx, vram_token_budget, MAX_TOTAL_CTX_POOL)
 
     kv_cache_type = "q4_0" if (gpu.name == "L4" and free_vram_gb < 3.5) else "q8_0"
@@ -125,7 +142,6 @@ def compute_gpu_tier_config(
         quant=quant,
         parallel_slots=parallel_slots,
         total_ctx=total_ctx,
-        max_ctx_per_slot=max_ctx_per_slot,
         offload_engram_cpu=offload_engram_cpu,
         kv_cache_type=kv_cache_type,
         fallback_tiers=[],
@@ -137,11 +153,15 @@ def compute_gpu_tier_config(
 def build_tiers_for_profile(
     profile: ModelProfile,
     quant_override: str | None = None,
+    allow_measured_l4: bool = True,
 ) -> dict[str, GPUTierConfig]:
-    """Build all physically eligible Colab GPU tiers and safe fallback chains for `profile`."""
+    """Build all physically eligible Colab GPU tiers and safe fallback chains for `profile`.
+
+    `allow_measured_l4=False` is for a setup that differs from the one measured on an L4.
+    """
     eligible: list[GPUTierConfig] = []
     for gpu in ORDERED_GPU_SPECS:
-        cfg = compute_gpu_tier_config(profile, gpu, quant_override=quant_override)
+        cfg = compute_gpu_tier_config(profile, gpu, quant_override, allow_measured_l4)
         if cfg is not None:
             eligible.append(cfg)
 
@@ -162,25 +182,28 @@ def build_tiers_for_profile(
     return result
 
 
+def largest_slot_ctx(tiers: dict[str, GPUTierConfig]) -> int:
+    """Return the longest context that a request can get on any of the tiers."""
+    return max(t.max_ctx_per_slot for t in tiers.values())
+
+
 def select_tier_for_demand(
     tiers: dict[str, GPUTierConfig],
     concurrent_requests: int,
     max_required_ctx: int,
 ) -> str:
-    """Pick the cheapest eligible GPU tier that satisfies concurrency and context demand."""
+    """Pick the tier to request first: the cheapest one that suffices, but T4 only as a last resort.
+
+    A running GPU is never replaced, and a T4 would make later agents wait for its few slots.
+    """
     if not tiers:
         raise ValueError("No eligible GPU tiers configured.")
 
-    ordered = sorted(tiers.values(), key=lambda t: t.rank)
-    req_agents = max(1, concurrent_requests)
-    req_ctx = max(1024, max_required_ctx)
-
-    for tier in ordered:
-        fits_slots = tier.parallel_slots >= req_agents
-        fits_single_ctx = tier.max_ctx_per_slot >= req_ctx
-        # Allow shared/prefix-cached multi-agent contexts while ensuring total pool isn't tiny
-        fits_pool = tier.total_ctx >= min(req_agents * req_ctx, req_agents * 65536)
-        if fits_slots and fits_single_ctx and fits_pool:
+    ordered = sorted(tiers.values(), key=lambda t: (t.name == "T4", t.rank))
+    # A length that no slot can hold must not pull the choice to a more expensive tier.
+    required_ctx = min(max_required_ctx, largest_slot_ctx(tiers))
+    fitting = [t for t in ordered if t.max_ctx_per_slot >= required_ctx]
+    for tier in fitting:
+        if tier.parallel_slots >= concurrent_requests:
             return tier.name
-
-    return ordered[-1].name
+    return max(fitting, key=lambda t: t.parallel_slots).name

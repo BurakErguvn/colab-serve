@@ -13,6 +13,7 @@ from colab_serve.catalog import (
     THINKING_ANTI_LOOP_SAMPLING,
 )
 from colab_serve.config import Settings
+from colab_serve.tier_selector import largest_slot_ctx
 
 DEFAULT_EFFORT_LEVELS: tuple[str, ...] = ("off", "low", "high", "xhigh")
 
@@ -26,7 +27,7 @@ NON_THINKING_SAMPLING_DEFAULTS: dict[str, Any] = dict(QWEN4_NON_THINKING_SAMPLIN
 
 def build_public_models(settings: Settings) -> list[dict[str, Any]]:
     """Build the OpenAI `/v1/models` list dynamically from Settings & ModelProfile."""
-    max_ctx = max((t.max_ctx_per_slot for t in settings.gpu_tiers.values()), default=131072)
+    max_ctx = largest_slot_ctx(settings.gpu_tiers)
     owner = settings.hf_repo.split("/")[0] if "/" in settings.hf_repo else "colab-serve"
     profile = settings.model_profile
 
@@ -120,13 +121,8 @@ def _count_text_chars(obj: Any) -> int:
         return 0
 
 
-def estimate_required_context(payload: dict[str, Any]) -> int:
-    """Return the smallest per-slot context (in tokens) a GPU needs to serve this request.
-
-    This is the estimated prompt plus room for a reply, enlarged so that both fill at most 90%
-    of the slot. `max_tokens` and `max_completion_tokens` are ignored on purpose: many clients
-    send a large fixed value, and llama-server accepts any value as long as the prompt fits.
-    """
+def estimate_prompt_tokens(payload: dict[str, Any]) -> int:
+    """Estimate the length of the prompt, tool definitions included, from its characters."""
     chars = 0
     if "messages" in payload:
         chars += _count_text_chars(payload["messages"])
@@ -137,11 +133,45 @@ def estimate_required_context(payload: dict[str, Any]) -> int:
     if "functions" in payload:
         chars += _count_text_chars(payload["functions"])
 
-    estimated_prompt_tokens = math.ceil(chars / 3.5) + 256
+    return math.ceil(chars / 3.5) + 256
 
+
+def estimate_required_context(payload: dict[str, Any]) -> int:
+    """Return the smallest per-slot context (in tokens) a GPU needs to serve this request.
+
+    This is the estimated prompt plus room for a reply, enlarged so that both fill at most 90%
+    of the slot. `max_tokens` and `max_completion_tokens` are ignored on purpose: many clients
+    send a large fixed value, and llama-server accepts any value as long as the prompt fits.
+    """
     # ceil(needed / 0.9) in integers: a rounding error here would move the exact slot limits.
-    needed = estimated_prompt_tokens + REPLY_RESERVE_TOKENS
+    needed = estimate_prompt_tokens(payload) + REPLY_RESERVE_TOKENS
     return (needed * 10 + 8) // 9
+
+
+def too_long_error(
+    payload: dict[str, Any], estimated_ctx: int, settings: Settings
+) -> dict[str, Any] | None:
+    """Return the error for a request that is certainly too long for every GPU, or else None.
+
+    The estimate can be far too high, so there is a wide margin: up to twice the largest slot,
+    llama-server decides. The message contains the words that llama-server uses for the same error.
+    """
+    slot_ctx = largest_slot_ctx(settings.gpu_tiers)
+    if estimated_ctx <= 2 * slot_ctx:
+        return None
+    tokens = estimate_prompt_tokens(payload)
+    return {
+        "error": {
+            "code": 400,
+            "type": "exceed_context_size_error",
+            "message": (
+                f"request (about {tokens} tokens) exceeds the available context size "
+                f"({slot_ctx} tokens) of every GPU that can run this model"
+            ),
+            "n_prompt_tokens": tokens,
+            "n_ctx": slot_ctx,
+        }
+    }
 
 
 def normalize_chat_payload(

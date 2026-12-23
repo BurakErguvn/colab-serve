@@ -28,8 +28,6 @@ def make_settings(**overrides: Any) -> Settings:
         preset="qwen4-35b-a3b",
         burst_coalesce_seconds=0,
         idle_timeout_seconds=60,
-        promote_queue_threshold=3,
-        drain_timeout_seconds=2,
         quota_cooldown_seconds=60,
     )
     values.update(overrides)

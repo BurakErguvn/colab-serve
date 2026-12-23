@@ -15,7 +15,6 @@ import pytest_asyncio
 from pydantic import ValidationError
 
 from colab_serve.colab_driver import ColabDriverError
-from colab_serve.config import GPUTierConfig
 from colab_serve.scheduler import RuntimeState
 from tests.spec.orphan_support import OrphanEnv, start, status_field, tier
 from tests.spec.shutdown_support import (
@@ -46,25 +45,6 @@ async def release(lease):
 def opening_calls(b) -> list[str]:
     """The searches, usage measurements and creates, in the order they were made."""
     return [op for op, _ in b.calls if op in ("list", "usage", "create")]
-
-
-def assert_search_before_create(b) -> None:
-    """One search, made before the create and before the measurement preceding it."""
-    ops = opening_calls(b)
-    assert ops.count("list") == 1 and "create" in ops, ops
-    before_create = ops[:ops.index("create")]
-    assert "usage" in before_create, ops
-    last_measurement = len(before_create) - 1 - before_create[::-1].index("usage")
-    assert ops.index("list") < last_measurement, ops
-
-
-def two_slot_sizes() -> dict:
-    """An L4 with 64K slots below an A100 with 128K slots."""
-    def make(name, slot, rank, other):
-        return GPUTierConfig(
-            name=name, colab_gpu=name, quant="Q4_K_M", parallel_slots=4, total_ctx=4 * slot,
-            max_ctx_per_slot=slot, rank=rank, fallback_tiers=[other])
-    return {"L4": make("L4", 64 * 1024, 1, "A100"), "A100": make("A100", 128 * 1024, 2, "L4")}
 
 
 # --------------------------------------------------------------------------- AC-1
@@ -137,35 +117,6 @@ async def test_ac2_an_opening_searches_then_measures_then_creates(oenv, kind):
     b, m = oenv.new()
     await asyncio.wait_for(start_request(oenv, m, kind), 1)
     assert opening_calls(b) == ["list", "usage", "create"]
-
-
-async def test_ac2_an_upgrade_searches_once_before_creating(oenv):
-    """Replacing the active session with a bigger one searches again, once."""
-    b, m = oenv.new()
-    await release(await lease_of(m))
-    assert b.n("list") == 1
-    await asyncio.wait_for(m.prewarm(agents=4, context=32768), 2)
-    assert b.n("list") == 2
-    assert m.active_session.tier.name == "A100"
-
-
-@pytest.mark.parametrize("trigger", ["acquire", "prewarm"])
-async def test_ac2_an_upgrade_behind_a_lease_searches_before_creating(oenv, trigger):
-    """A large request that waits for a lease to end still searches before the new create."""
-    b, m = oenv.new(gpu_tiers=two_slot_sizes())
-    held = await asyncio.wait_for(m.acquire(estimated_ctx=1000), 1)
-    assert held.tier_name == "L4"
-    b.calls.clear()
-    large = 100 * 1024
-    request = oenv.spawn(m.acquire(estimated_ctx=large) if trigger == "acquire"
-                         else m.prewarm(agents=1, context=large))
-    await eventually(lambda: m.state == RuntimeState.PROMOTING, 1, "state PROMOTING")
-    assert b.n("create") == 0
-    await release(held)
-    await asyncio.wait_for(request, 2)
-    assert m.active_session.tier.name == "A100"
-    assert b.n("create") == 1
-    assert_search_before_create(b)
 
 
 async def test_ac2_falling_back_to_another_tier_does_not_search_again(oenv):
@@ -439,19 +390,17 @@ async def test_ac11_no_search_while_a_session_is_active(oenv):
 
 # --------------------------------------------------------------------------- AC-12
 
-async def test_ac12_prewarm_replaces_a_taken_over_session_that_is_too_small(oenv):
-    """A prewarm that needs a bigger GPU upgrades from the taken over one."""
+async def test_ac12_prewarm_keeps_a_taken_over_session_that_is_too_small(oenv):
+    """A prewarm that would need a bigger GPU keeps the taken over one."""
     b, m = oenv.new()
     b.add_orphan("o1", tier("L4"))
     status = await asyncio.wait_for(m.prewarm(agents=4, context=32768), 2)
-    assert status["active_session"]["tier"] == "A100"
-    assert m.active_session.session_name != "o1"
-    assert m.active_session.session_name in status["active_session"].values()
-    assert m.active_session.tier.name == "A100"
-    assert b.calls.count(("stop", "o1")) == 1
-    assert b.n("create") == 1
-    assert len(b.server) == 1
-    assert "o1" not in b.server
+    assert status["active_session"]["tier"] == "L4"
+    assert "o1" in status["active_session"].values()
+    assert m.active_session.session_name == "o1"
+    assert b.n("create") == 0
+    assert b.n("stop") == 0
+    assert b.server == {"o1"}
 
 
 async def test_ac12_prewarm_keeps_a_taken_over_session_that_is_big_enough(oenv):

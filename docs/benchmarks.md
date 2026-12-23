@@ -11,7 +11,7 @@ Results of the models that we have run live on Colab GPUs. Every number was meas
 
 Measured on 2026-12-23. L4 (23,034 MiB VRAM), `UD-IQ4_XS` with the Engram table in host RAM, `q8_0` KV cache, 2 slots of 64K context.
 
-colab-serve does not start this model on L4 by default; the tests used a custom tier. No A100 or G4 was available, so there are no results for them.
+These are the settings with which colab-serve starts this model on L4 by default. The tests set them through a custom tier, before they became the default. No A100 or G4 was available, so there are no results for them.
 
 ### Coding: HumanEval+
 
@@ -60,7 +60,7 @@ Several requests at the same time, with MTP depth 3, 4 slots of 32K and a `q4_0`
 
 ## gpt-oss-20b
 
-Run on 2026-12-23 with the L4 settings of the preset: `Q4_K_M`, 4 slots of 64K context, thinking `medium`, llama.cpp b13649. For the test, colab-serve was limited to L4. By default it tries T4 first when one request with a short prompt arrives; T4 has not been tested.
+Run on 2026-12-23 with the L4 settings of the preset: `Q4_K_M`, 4 slots of 64K context, thinking `medium`, llama.cpp b13649. L4 is also the first GPU that colab-serve requests for this model. T4, which it uses if no L4 is available, has not been tested.
 
 - It was ready 109 s after the request, 44 s of which was the model download.
 - It answered requests, and colab-serve reconnected to it after the service was killed. Speed and answer quality have not been measured.

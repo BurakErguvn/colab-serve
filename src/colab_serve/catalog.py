@@ -115,6 +115,9 @@ class ModelProfile:
     compact_quant: str | None = None
     offloadable_table_gb: float = 0.0
     engram_offload_tensor: str | None = None
+    # `compact_quant` was measured on an L4 with 2 slots of 64K and the offloadable table in host
+    # RAM, so the general L4 rules, which would skip that GPU, do not apply to it.
+    measured_on_l4: bool = False
     supports_reasoning: bool = False
     reasoning_efforts: tuple[str, ...] = ()
     default_reasoning_effort: str = "high"
@@ -137,6 +140,7 @@ MODEL_PRESETS: dict[str, ModelProfile] = {
         vram_weights_gb=18.0,
         offloadable_table_gb=12.0,
         engram_offload_tensor="per_layer_token_embd=CPU",
+        measured_on_l4=True,
         kv_kb_per_token_q8=10.0,
         max_native_ctx=1048576,
         default_quant="UD-Q4_K_M",
@@ -225,7 +229,7 @@ MODEL_PRESETS: dict[str, ModelProfile] = {
         preset_id="gemma-4-12b",
         hf_repo="unsloth/gemma-4-12b-it-GGUF",
         family="gemma4",
-        description="Google Gemma 4 12B Dense (lightweight, runs on T4 for ultra-low CU cost)",
+        description="Google Gemma 4 12B Dense (lightweight, fits on every Colab GPU)",
         total_params_b=12.0,
         active_params_b=12.0,
         vram_weights_gb=7.5,
@@ -266,7 +270,7 @@ MODEL_PRESETS: dict[str, ModelProfile] = {
         preset_id="gpt-oss-20b",
         hf_repo="unsloth/gpt-oss-20b-GGUF",
         family="gpt_oss",
-        description="OpenAI gpt-oss-20b MoE (3.6B active, MXFP4/Q4, runs on T4→G4)",
+        description="OpenAI gpt-oss-20b MoE (3.6B active, MXFP4/Q4, fits on every Colab GPU)",
         total_params_b=21.0,
         active_params_b=3.6,
         vram_weights_gb=12.0,

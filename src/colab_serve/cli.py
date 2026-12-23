@@ -34,7 +34,11 @@ from colab_serve.service import (
     service_status,
     uninstall_service,
 )
-from colab_serve.tier_selector import build_tiers_for_profile, select_tier_for_demand
+from colab_serve.tier_selector import (
+    build_tiers_for_profile,
+    largest_slot_ctx,
+    select_tier_for_demand,
+)
 
 
 def _apply_model_args(args: argparse.Namespace, settings: Settings) -> None:
@@ -104,15 +108,14 @@ def _cmd_plan(args: argparse.Namespace, settings: Settings) -> int:
         )
 
     print()
-    print("Automatic Routing Matrix (Agents x Context per Agent):")
+    print("Automatic Routing Matrix (GPU requested first, by context per request):")
     contexts = [32768, 65536, 131072]
-    print(f"  {'AGENTS':<8}" + "".join(f"{f'{c // 1024}K ctx':<12}" for c in contexts))
-    for agents in (1, 2, 4, 8):
-        row = f"  {agents:<8}"
-        for ctx in contexts:
-            picked = select_tier_for_demand(tiers, concurrent_requests=agents, max_required_ctx=ctx)
-            row += f"{picked:<12}"
-        print(row)
+    longest = largest_slot_ctx(tiers)
+    first = [select_tier_for_demand(tiers, 1, c) if c <= longest else "-" for c in contexts]
+    for label, cells in (("CONTEXT", [f"{c // 1024}K" for c in contexts]), ("FIRST GPU", first)):
+        print(f"  {label:<11}" + "".join(f"{cell:<6}" for cell in cells).rstrip())
+    print()
+    print("More requests than slots wait for a free one; a running GPU is never replaced by another.")
     return 0
 
 
