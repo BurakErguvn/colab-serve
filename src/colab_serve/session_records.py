@@ -64,6 +64,12 @@ class _SessionRecords:
             raise
         return claimed
 
+    async def existing(self, names: Iterable[str]) -> set[str]:
+        """Return the names that have a record, whoever holds it."""
+        found: set[str] = set()
+        await self._run(self._find, list(names), found)
+        return found
+
     async def release(self, name: str) -> None:
         """Unlock a record but keep it: the session may still be running."""
         await self._run(self._release, [name])
@@ -142,6 +148,10 @@ class _SessionRecords:
             claimed[name] = b""  # what an unreadable record counts as
             with contextlib.suppress(OSError), open(fd, "rb", closefd=False) as file:
                 claimed[name] = file.read()
+
+    def _find(self, names: list[str], found: set[str]) -> None:
+        with contextlib.suppress(*_UNUSABLE):
+            found.update(name for name in names if self._path(name).exists())
 
     def _release(self, names: Iterable[str]) -> None:
         for name in names:

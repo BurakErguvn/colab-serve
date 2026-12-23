@@ -1,4 +1,4 @@
-"""Async wrapper around google-colab-cli and OpenSSH local port-forwarding."""
+"""Async wrapper around the Colab API, google-colab-cli and OpenSSH local port-forwarding."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import httpx
 from pydantic import TypeAdapter
@@ -32,6 +32,37 @@ logger = logging.getLogger(__name__)
 # Service managers and Ctrl+C also signal our child processes. Ignored signals survive exec, so
 # the child outlives them and keeps its PID. `preexec_fn` has no such effect under uvloop.
 _IGNORE_STOP_SIGNALS = ("/bin/sh", "-c", 'trap "" TERM INT; exec "$@"', "sh")
+
+_BRIDGE = Path(__file__).with_name("colab_api_bridge.py")
+PROJECT_VARIABLE = "COLAB_SERVE_GOOGLE_CLOUD_PROJECT"
+_ENABLE_API_URL = "https://console.cloud.google.com/apis/library/colaboratory.googleapis.com"
+_COLAB_URL = "https://colab.research.google.com"
+
+PROJECT_REQUIRED = (
+    f"{PROJECT_VARIABLE} is not set to a valid Google Cloud project ID, so no Colab GPU can be "
+    "requested. Create a project at https://console.cloud.google.com/projectcreate, enable the "
+    f"Colab API at {_ENABLE_API_URL}, and set {PROJECT_VARIABLE} to the ID of the project (not "
+    "its display name)."
+)
+_NOT_SIGNED_IN = (
+    "colab-cli is not authenticated. Run `colab whoami` once interactively in your terminal."
+)
+_INCOMPATIBLE_CLI = (
+    "The installed `colab` command is not compatible with this version of colab-serve. Run "
+    "`uv tool install google-colab-cli==0.8.1`."
+)
+
+# Reasons and codes with which the Colab API refuses a request
+_PROJECT_REASONS = {
+    "SERVICE_DISABLED",
+    "USER_PROJECT_DENIED",
+    "CONSUMER_INVALID",
+    "RESOURCE_PROJECT_INVALID",
+}
+_NO_PERMISSION = {"PERMISSION_DENIED", "UNAUTHENTICATED", "HTTP 401", "HTTP 403"}
+_GPU_UNAVAILABLE = {"FAILED_PRECONDITION", "INVALID_ARGUMENT", "HTTP 400"}
+
+_RUNTIME_NAME = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
 
 
 def _shielded_cmd(cmd: list[str]) -> list[str]:
@@ -61,6 +92,12 @@ class AuthRequiredError(ColabDriverError):
 
 class QuotaUnavailableError(ColabDriverError):
     """Raised when the requested GPU tier cannot be allocated due to quota/entitlement."""
+
+
+class _UnclearOutcomeError(ColabDriverError):
+    """Raised when a request to the Colab API may or may not have taken effect."""
+
+    timed_out = False
 
 
 @dataclass
@@ -169,23 +206,33 @@ def _is_auth_prompt(text: str) -> bool:
     )
 
 
-def _is_quota_or_unavailable(text: str) -> bool:
-    low = text.lower()
-    markers = (
-        "400",
-        "503",
-        "quota",
-        "entitlement",
-        "unavailable",
-        "cannot assign",
-        "no backend",
-        "capacity",
-        "limit",
-        "not eligible",
-        "too many active sessions",
-        "busy",
-    )
-    return any(m in low for m in markers)
+def _redact(text: str) -> str:
+    """Hide the connection tokens and addresses of VMs in the output of a command."""
+    text = re.sub(r"(colab-runtime-proxy-token=)[^\s&\"'<>]+", r"\1[redacted]", text, flags=re.I)
+    return re.sub(r"(?<![\w.-])[\w.-]+\.colab\.dev\b", "[redacted]", text, flags=re.I)
+
+
+def _python_of(command: str) -> str:
+    """Return the Python interpreter that runs a Python script, from its first lines."""
+    script = shutil.which(command)
+    if script is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), command)
+    python: str | None = None
+    try:
+        with open(script, encoding="utf-8", errors="replace") as file:
+            first, second = file.readline(4096), file.readline(4096)
+        if first.startswith("#!/bin/sh") and second.startswith("'''exec'"):
+            python = shlex.split(second)[1]  # written for paths that a first line cannot hold
+        elif first.startswith("#!"):
+            program, *arguments = first[2:].split()
+            python = arguments[0] if os.path.basename(program) == "env" else program
+    except (OSError, ValueError, IndexError):
+        pass
+    if python is not None and os.path.basename(python).lower().startswith("python"):
+        python = shutil.which(python)
+        if python is not None:
+            return python
+    raise ColabDriverError(_INCOMPATIBLE_CLI)
 
 
 def parse_usage_output(raw: str) -> UsageSnapshot:
@@ -214,21 +261,6 @@ def parse_usage_output(raw: str) -> UsageSnapshot:
         burn_rate_cu_per_hour=rate,
         raw_output=raw.strip(),
     )
-
-
-# `colab sessions` prints "[name] endpoint | Hardware: L4 | Shape: ... | Variant: ..."
-_SESSION_LINE = re.compile(r"\[(.+?)\] (\S+) \| Hardware: ([^|]*)")
-_UNNAMED = "?"  # a notebook, another computer, or a `colab new` that was cut short
-_SESSION_NOT_FOUND = re.compile(r"^\[colab\] Session (?:'.*' )?not found\.\s*$", re.MULTILINE)
-
-
-def _parse_sessions_output(raw: str) -> list[tuple[str, str, str]]:
-    """Return (name, endpoint, hardware) for every session that `colab sessions` lists."""
-    matches = [_SESSION_LINE.match(line.strip()) for line in raw.splitlines()]
-    rows = [(m[1], m[2], m[3].strip()) for m in matches if m is not None]
-    if not rows and "No active sessions found" not in raw:
-        raise ColabDriverError(f"Unexpected output from `colab sessions`: {raw.strip()[-500:]!r}")
-    return rows
 
 
 async def _accepts_connections(port: int) -> bool:
@@ -271,7 +303,7 @@ class ColabCLIBackend:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._records = _SessionRecords(Path(settings.state_dir))
-        self._reported_endpoints: set[str] = set()
+        self._reported_runtimes: set[str] = set()
 
     def _base_cmd(self) -> list[str]:
         cmd = [self._settings.colab_binary, "--auth", self._settings.colab_auth]
@@ -279,41 +311,112 @@ class ColabCLIBackend:
             cmd.extend(["--config", self._settings.colab_config_path])
         return cmd
 
-    async def _run_colab(
+    async def _run(
         self,
-        args: list[str],
+        cmd: list[str],
         *,
-        timeout: float | None = 60.0,
+        timeout: float | None,
         ignore_stop_signals: bool = False,
-    ) -> tuple[int, str, str]:
-        cmd = self._base_cmd() + args
+        env: dict[str, str] | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        """Run a command to its end; a timeout (TimeoutError) or a cancellation kills it."""
         logger.debug("Running command: %s", " ".join(cmd))
         proc = await asyncio.create_subprocess_exec(
             *(_shielded_cmd(cmd) if ignore_stop_signals else cmd),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=env,
         )
         try:
-            if timeout is not None and timeout > 0:
-                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            else:
-                stdout_b, stderr_b = await proc.communicate()
-        except asyncio.TimeoutError:
-            await _kill_and_reap(proc)
-            raise ColabDriverError(f"Command timed out after {timeout}s: {' '.join(cmd)}")
+            limit = timeout if timeout is not None and timeout > 0 else None
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), limit)
         except BaseException:
             await _kill_and_reap(proc)
             raise
-
-        stdout = stdout_b.decode("utf-8", errors="replace")
-        stderr = stderr_b.decode("utf-8", errors="replace")
-        combined = f"{stdout}\n{stderr}"
-        if _is_auth_prompt(combined):
-            raise AuthRequiredError(
-                "colab-cli is not authenticated. Run `colab whoami` once interactively in your terminal."
-            )
         return proc.returncode or 0, stdout, stderr
+
+    def _api_command(self, operation: str, *args: str) -> list[str]:
+        """Return the command for an operation of the bridge; raise if the API cannot be used."""
+        python = _python_of(self._settings.colab_binary)
+        if self._settings.google_cloud_project is None and operation != "check":
+            raise ColabDriverError(PROJECT_REQUIRED)
+        cmd = [python, "-I", str(_BRIDGE), "--auth", self._settings.colab_auth]
+        if self._settings.colab_config_path:
+            cmd.extend(["--config", self._settings.colab_config_path])
+        return [*cmd, operation, *args]
+
+    async def _call_api(
+        self,
+        purpose: str,
+        cmd: list[str],
+        *,
+        timeout: float | None = 20.0,
+        ignore_stop_signals: bool = False,
+        creating: bool = False,
+    ) -> dict[str, Any]:
+        """Run the bridge and return its result. `purpose` completes "Could not ..."."""
+        # Not on the command line, where every user of the computer could read it.
+        env = {**os.environ, PROJECT_VARIABLE: self._settings.google_cloud_project or ""}
+        try:
+            _, stdout, _ = await self._run(
+                cmd, timeout=timeout, ignore_stop_signals=ignore_stop_signals, env=env
+            )
+        except TimeoutError:
+            error = _UnclearOutcomeError(f"Could not {purpose}: timed out after {timeout}s")
+            error.timed_out = True
+            raise error from None
+        try:
+            result = json.loads(stdout)
+        except ValueError:
+            result = {"error": "unclear", "detail": "the Colab API bridge ended without a result"}
+        match result.get("error"):
+            case None:
+                return result
+            case "auth":
+                raise AuthRequiredError(_NOT_SIGNED_IN)
+            case "incompatible":
+                raise ColabDriverError(_INCOMPATIBLE_CLI)
+            case "refused":
+                raise self._refusal(purpose, result["status"], result["reason"], creating)
+            case "failed":
+                raise ColabDriverError(f"Could not {purpose}: {result['detail']}")
+        raise _UnclearOutcomeError(f"Could not {purpose}: {result['detail']}")
+
+    @staticmethod
+    def _refusal(
+        purpose: str, status: str, reason: str | None, creating: bool
+    ) -> ColabDriverError:
+        message = f"Could not {purpose}: Colab answered {reason or status}."
+        if reason in _PROJECT_REASONS or status in _NO_PERMISSION:
+            return ColabDriverError(
+                f"{message} Check that {PROJECT_VARIABLE} is the ID of a project that your "
+                f"Google account may use, and that the Colab API is enabled in it: "
+                f"{_ENABLE_API_URL}"
+            )
+        if reason == "TOO_MANY_ACTIVE_RUNTIMES":
+            message += f" You can close a runtime that you do not need at {_COLAB_URL}."
+        if creating and status in _GPU_UNAVAILABLE:
+            return QuotaUnavailableError(message)
+        return ColabDriverError(message)
+
+    async def _run_colab(
+        self,
+        args: list[str],
+        *,
+        timeout: float | None = 60.0,
+    ) -> tuple[int, str, str]:
+        cmd = self._base_cmd() + args
+        try:
+            code, stdout_b, stderr_b = await self._run(cmd, timeout=timeout)
+        except TimeoutError:
+            raise ColabDriverError(f"Command timed out after {timeout}s: {' '.join(cmd)}")
+
+        stdout = _redact(stdout_b.decode("utf-8", errors="replace"))
+        stderr = _redact(stderr_b.decode("utf-8", errors="replace"))
+        if _is_auth_prompt(f"{stdout}\n{stderr}"):
+            raise AuthRequiredError(_NOT_SIGNED_IN)
+        return code, stdout, stderr
 
     async def _run_colab_streaming(
         self,
@@ -338,14 +441,12 @@ class ColabCLIBackend:
                 raw = await proc.stdout.readline()
                 if not raw:
                     break
-                text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                text = _redact(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
                 lines.append(text)
                 if text:
                     logger.info("[remote] %s", text)
                 if _is_auth_prompt(text):
-                    raise AuthRequiredError(
-                        "colab-cli is not authenticated. Run `colab whoami` once interactively in your terminal."
-                    )
+                    raise AuthRequiredError(_NOT_SIGNED_IN)
             await proc.wait()
 
         try:
@@ -390,22 +491,27 @@ class ColabCLIBackend:
             return UsageSnapshot(raw_output=combined)
         return parse_usage_output(combined)
 
+    async def check_bridge(self) -> None:
+        """Raise unless the installed `colab` command has what the bridge needs."""
+        await self._call_api("check the `colab` command", self._api_command("check"))
+
+    async def list_runtimes(self) -> list[dict[str, Any]]:
+        """Return `name` and `cpu` of every VM of the account, whoever started it."""
+        result = await self._call_api("list the Colab runtimes", self._api_command("list"))
+        return result["runtimes"]
+
     async def list_sessions(self) -> list[OrphanedSession]:
-        code, stdout, stderr = await self._run_colab(["sessions"], timeout=20.0)
-        if code != 0:
-            raise ColabDriverError(f"colab sessions failed: {(stderr or stdout).strip()}")
-        names: list[str] = []
-        for name, endpoint, hardware in _parse_sessions_output(stdout):
-            if name != _UNNAMED:
-                names.append(name)
-            elif hardware != "CPU" and endpoint not in self._reported_endpoints:
-                self._reported_endpoints.add(endpoint)
+        runtimes = await self.list_runtimes()
+        names = [runtime["name"] for runtime in runtimes]
+        ours = await self._records.existing(names)
+        for name in (runtime["name"] for runtime in runtimes if not runtime["cpu"]):
+            if name not in ours and name not in self._reported_runtimes:
+                self._reported_runtimes.add(name)
                 logger.info(
-                    "A Colab session (%s) is running that was not started by name from this "
-                    "computer. colab-serve leaves it alone. If you do not need it, run "
-                    "`colab stop -s %s`.",
-                    hardware,
-                    endpoint,
+                    "Colab runtime %s was not started by colab-serve on this computer, so "
+                    "colab-serve leaves it alone. If you do not need it, close it at %s.",
+                    name,
+                    _COLAB_URL,
                 )
         claimed = await self._records.claim(names)
         # No awaits from here on: these sessions are ours now and must reach the caller.
@@ -425,40 +531,51 @@ class ColabCLIBackend:
         return OrphanedSession(session_name, tier, bootstrap, started_at)
 
     async def create_session(self, session_name: str, gpu: str, high_mem: bool) -> None:
-        args = ["new", "-s", session_name, "--gpu", gpu]
-        if high_mem:
-            args.append("--high-mem")
+        # L4 has only one shape.
+        shape = "SHAPE_HIGHMEM" if high_mem and gpu != "L4" else "SHAPE_STANDARD"
+        cmd = self._api_command("create", session_name, gpu, shape)
+        if len(session_name) > 63 or not _RUNTIME_NAME.fullmatch(session_name):
+            raise ColabDriverError(
+                f"Colab does not accept the session name {session_name!r}. It may have up to 63 "
+                "lowercase letters, digits and hyphens, and must start with a letter and end with "
+                "a letter or digit. Change COLAB_SERVE_SESSION_PREFIX."
+            )
         try:
             await self._records.create(session_name)
-            code, stdout, stderr = await self._run_colab(
-                args,
+            await self._call_api(
+                f"start GPU {gpu} (high_mem={high_mem})",
+                cmd,
                 timeout=self._settings.allocation_timeout_seconds,
                 ignore_stop_signals=True,
+                creating=True,
             )
-        except (AuthRequiredError, FileNotFoundError):
-            # `colab new` never got as far as asking for a VM.
-            await self._records.discard(session_name)
-            raise
-        except ColabDriverError as exc:
-            if "timed out" in str(exc).lower():
-                # Best-effort cleanup in case the backend finished assigning right after our timeout
-                await self.stop_session(session_name)
-                raise QuotaUnavailableError(
-                    f"Timed out allocating GPU {gpu} (high_mem={high_mem}): {exc}"
-                ) from exc
-            await self._records.release(session_name)
+            return
+        except _UnclearOutcomeError as exc:
+            unclear: ColabDriverError = QuotaUnavailableError(str(exc)) if exc.timed_out else exc
+        except (ColabDriverError, OSError):
+            await self._records.discard(session_name)  # there is no VM
             raise
         except BaseException:
             await self._records.release(session_name)
             raise
-        if code != 0:
-            await self._records.discard(session_name)
-            detail = (stderr or stdout).strip()
-            if _is_quota_or_unavailable(detail):
-                raise QuotaUnavailableError(
-                    f"Colab could not allocate GPU {gpu} (high_mem={high_mem}): {detail}"
-                )
-            raise ColabDriverError(f"colab new failed for GPU {gpu}: {detail}")
+        # The VM may exist, or appear only after this DELETE. Its record stays, so that a later
+        # search finds it.
+        try:
+            await self._delete_runtime(session_name)
+        except ColabDriverError as exc:
+            logger.warning("%s", exc)
+        finally:
+            await self._records.release(session_name)
+        raise unclear
+
+    async def _delete_runtime(self, session_name: str) -> None:
+        """Delete a VM; it is no error if there is none."""
+        await self._call_api(
+            f"stop Colab session {session_name}",
+            self._api_command("delete", session_name),
+            timeout=30.0,
+            ignore_stop_signals=True,
+        )
 
     def _bootstrap_env(self, tier: GPUTierConfig) -> list[str]:
         """Settings of the VM script for a tier. The Hugging Face token is not among them."""
@@ -578,6 +695,11 @@ class ColabCLIBackend:
         remote_port: int,
         force: bool = False,
     ) -> TunnelHandle:
+        # `colab ssh` would start a CPU VM for a session that is missing from its session file. This
+        # writes the session to that file, with a token that lasts long enough to connect.
+        await self._call_api(
+            f"connect to Colab session {session_name}", self._api_command("refresh", session_name)
+        )
         requested_port, local_port = local_port, await _usable_local_port(local_port)
         if local_port != requested_port:
             logger.warning(
@@ -645,7 +767,7 @@ class ColabCLIBackend:
                         stderr_b = await proc.stderr.read() if proc.stderr else b""
                         raise ColabDriverError(
                             f"SSH tunnel exited prematurely (code={proc.returncode}): "
-                            f"{stderr_b.decode('utf-8', errors='replace').strip()}"
+                            f"{_redact(stderr_b.decode('utf-8', errors='replace')).strip()}"
                         )
                     try:
                         resp = await client.get(f"{base_url}/health")
@@ -673,21 +795,29 @@ class ColabCLIBackend:
                     await tunnel.close()
                 except Exception as exc:
                     logger.warning("Failed to close the SSH tunnel of %s: %s", session_name, exc)
-            code, stdout, stderr = await self._run_colab(
-                ["stop", "-s", session_name], timeout=30.0, ignore_stop_signals=True
-            )
-            gone = code == 0 or _SESSION_NOT_FOUND.search(f"{stdout}\n{stderr}") is not None
-            if code != 0:
-                logger.warning(
-                    "colab stop -s %s returned %d: %s",
-                    session_name,
-                    code,
-                    (stderr or stdout).strip(),
-                )
+            await self._delete_runtime(session_name)
+            gone = True
         except ColabDriverError as exc:
-            logger.warning("colab stop -s %s failed: %s", session_name, exc)
+            logger.warning("%s", exc)
         finally:
             if gone:
                 await self._records.discard(session_name)
             else:
                 await self._records.release(session_name)  # still running, as far as we know
+
+    async def stop_recorded_sessions(self) -> bool:
+        """Stop all sessions of this computer, even those of other colab-serve processes.
+
+        Returns False if some of them may still be running.
+        """
+        names = [runtime["name"] for runtime in await self.list_runtimes()]
+        complete = True
+        for name in sorted(await self._records.existing(names)):
+            try:
+                await self._delete_runtime(name)
+            except ColabDriverError as exc:
+                logger.warning("%s", exc)
+                complete = False
+            else:
+                await self._records.discard(name)
+        return complete

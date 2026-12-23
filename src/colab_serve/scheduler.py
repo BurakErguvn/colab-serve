@@ -231,8 +231,8 @@ class ColabRuntimeManager:
                 await self._backend.stop_session(owned.name, tunnel)
             except Exception as exc:
                 logger.error(
-                    "Failed to stop Colab session %s: %s. Run `colab sessions` to check "
-                    "whether it is still running.",
+                    "Failed to stop Colab session %s: %s. Run `colab-serve stop --force-colab` "
+                    "if it is still running.",
                     owned.name,
                     exc,
                 )
@@ -1106,7 +1106,7 @@ class ColabRuntimeManager:
             if overran:
                 logger.error(
                     "Shutdown budget of %.1fs ran out before these Colab sessions were stopped: "
-                    "%s. Run `colab sessions` and stop any that are still running.",
+                    "%s. Run `colab-serve stop --force-colab` to stop them.",
                     self._settings.shutdown_timeout_seconds,
                     ", ".join(self._owned),
                 )

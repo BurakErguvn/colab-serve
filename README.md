@@ -18,7 +18,7 @@ Works with **any Hugging Face GGUF model** via `llama.cpp`, with **`Qwen4-35B-A3
 flowchart LR
     H["OpenCode / Pi / Agents"] -->|"OpenAI API\n(model + reasoning_effort)"| P["colab-serve\nLocal Proxy (127.0.0.1:8000)"]
     P --> S["Internal Auto-Scaler\n(Coalesce · Tiering · Promote · 10m Idle Reaper)"]
-    S -->|"colab new / exec / stop\nssh --proxy-mode tunnel"| VM["Google Colab GPU VM\n(L4 · A100 · G4)"]
+    S -->|"Colab API: create / delete\ncolab ssh: setup and tunnel"| VM["Google Colab GPU VM\n(L4 · A100 · G4)"]
     HF["Hugging Face Hub\n(GGUF via hf_transfer)"] -->|"~1-2 min fresh pull\nto local NVMe"| VM
     VM -->|"127.0.0.1:18080\nllama-server"| P
 ```
@@ -31,7 +31,7 @@ More detailed diagrams: [docs/model](docs/model/README.md).
 
 ## Key Features
 
-- **Scale-to-Zero with Idle Reaper:** Provisions a Colab GPU VM on the first request and automatically calls `colab stop` after **10 minutes** (`600s`, configurable) of zero active requests. Logs real compute-unit (`colab usage`) consumption per session.
+- **Scale-to-Zero with Idle Reaper:** Provisions a Colab GPU VM on the first request and automatically deletes it after **10 minutes** (`600s`, configurable) of zero active requests. Logs real compute-unit (`colab usage`) consumption per session.
 - **Internal Dynamic GPU Auto-Scaler:**
   - **Cold-start burst coalescing (`2.5s`):** Collects simultaneous requests from a multi-agent orchestrator before provisioning so an 8-agent burst goes straight to `G4`/`A100` instead of wasting time on `L4`.
   - **Automatic tier selection:**
@@ -53,7 +53,8 @@ More detailed diagrams: [docs/model](docs/model/README.md).
 
 - **Linux or macOS** with `ssh` and an SSH key (e.g. `~/.ssh/id_ed25519` — generate one with `ssh-keygen -t ed25519` if missing).
 - [`uv`](https://docs.astral.sh/uv/) and **Python 3.15+** (`uv` downloads it automatically if it is missing).
-- Official **[`google-colab-cli`](https://github.com/googlecolab/google-colab-cli)** installed (`uv tool install google-colab-cli`) and a Google Colab plan with GPU compute units (e.g. Colab Pro / Google AI Pro / Ultra).
+- Official **[`google-colab-cli`](https://github.com/googlecolab/google-colab-cli)** installed (`uv tool install google-colab-cli==0.8.1`, the version colab-serve is tested with) and a Google Colab plan with GPU compute units (e.g. Colab Pro / Google AI Pro / Ultra).
+- A **Google Cloud project** with the Colab API enabled. It is free and needs no billing account; step 3 of the Quick Start sets it up.
 
 ---
 
@@ -75,13 +76,29 @@ Authenticate `colab` once interactively in your terminal (token is cached secure
 colab whoami
 ```
 
-### 3. Verify Your Environment
+### 3. One-Time Google Cloud Project
+
+colab-serve requests GPUs through the official [Colab API](https://developers.google.com/colab/api/reference/rest), which needs a Google Cloud project. Without it, colab-serve does not request a GPU.
+
+1. [Create a project](https://console.cloud.google.com/projectcreate) with the Google account that you use for Colab. No billing account is needed.
+2. With that project selected, open the [Colab API page](https://console.cloud.google.com/apis/library/colaboratory.googleapis.com) and click **Enable**.
+3. Write the project **ID** (not its display name) into `.env` in the `colab-serve` folder:
+
+```bash
+COLAB_SERVE_GOOGLE_CLOUD_PROJECT=your-project-id
+```
+
+### 4. Verify Your Environment
 
 ```bash
 uv run colab-serve check
 ```
 
-### 4. Start the Local OpenAI Proxy
+This also asks the Colab API for your sessions. It does not start a GPU.
+
+If the background service (step 6) is already installed, run `uv run colab-serve service restart` first: a running service does not notice changes in `.env`.
+
+### 5. Start the Local OpenAI Proxy
 
 **Default flagship preset (`Qwen4-35B-A3B`):**
 
@@ -138,7 +155,7 @@ The OpenAI-compatible API is now listening on `http://127.0.0.1:8000/v1`.
 | `gpt-oss-120b` | 117B MoE (5.1B active) | ~65 GB | `G4` | `low/medium/high` | `unsloth/gpt-oss-120b-GGUF` |
 | `llama-4-scout` | 109B MoE (17B active) | ~60 GB | `G4` | off | `unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF` |
 
-### 5. Run Automatically on Boot (Background Service)
+### 6. Run Automatically on Boot (Background Service)
 
 Keep the local proxy running in the background across reboots (Linux `systemd --user` & macOS `launchd`) — **zero Colab credits are burned while idle**:
 
@@ -157,7 +174,7 @@ uv run colab-serve service restart
 uv run colab-serve service uninstall
 ```
 
-When the service stops, running responses get up to 30 seconds to finish, requests still waiting for a GPU get a `503`, and the Colab session is stopped. This takes at most about 40 seconds. If Colab does not answer in that time, the log names the session to look for in `colab sessions`.
+When the service stops, running responses get up to 30 seconds to finish, requests still waiting for a GPU get a `503`, and the Colab session is stopped. This takes at most about 40 seconds. If Colab does not answer in that time, the log names the session; `colab-serve stop --force-colab` stops it.
 
 If colab-serve crashes or the computer loses power, the Colab session may keep running. After the restart, colab-serve reconnects to it without requesting a second GPU, or stops it if it does not match the current settings. It only touches sessions that it recorded itself; notebooks and sessions you opened by hand are left alone. `colab-serve service restart` is a normal stop: the GPU is stopped too.
 
@@ -190,7 +207,8 @@ uv run colab-serve status
 # Immediately stop the active Colab GPU runtime
 uv run colab-serve stop
 
-# Emergency cleanup: stop every named Colab session of this computer, including ones you opened by hand
+# Emergency cleanup: stop every session that colab-serve recorded, then run `colab stop --all`,
+# which also stops sessions you opened by hand with `colab`
 uv run colab-serve stop --force-colab
 ```
 

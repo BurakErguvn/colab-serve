@@ -26,6 +26,7 @@ import colab_serve.colab_driver as colab_driver
 from colab_serve.colab_driver import ColabCLIBackend, ColabDriverError, TunnelHandle
 from colab_serve.scheduler import ColabRuntimeManager
 from colab_serve.service import render_launchd_plist, render_systemd_unit
+from tests.api_fakes import PROJECT
 from tests.shutdown_fakes import FakeCommands, free_port, is_alive, make_settings
 
 try:
@@ -39,6 +40,7 @@ def _clean_environment(monkeypatch):
     for name in list(os.environ):
         if name.upper().startswith("COLAB_SERVE_"):
             monkeypatch.delenv(name)
+    monkeypatch.setenv("COLAB_SERVE_GOOGLE_CLOUD_PROJECT", PROJECT)
 
 
 @pytest.fixture
@@ -77,6 +79,8 @@ def test_cancelled_command_is_killed(fake, run, command):
     async def scenario() -> None:
         backend = make_backend(fake)
         fake.hold(command)
+        if command == "tunnel":
+            fake.add_vm("s1")
         tier = make_settings().gpu_tiers["A100"]
         call = {
             "new": lambda: backend.create_session("s1", "L4", False),
@@ -119,6 +123,7 @@ def test_create_and_stop_survive_the_service_signal(fake, run, signum):
 
 def test_tunnel_survives_the_service_signal_and_closes_at_once(fake, run):
     async def scenario() -> None:
+        fake.add_vm("s1")
         handle = await make_backend(fake).open_tunnel("s1", free_port(), 18080)
         pid = await fake.started("tunnel")
         os.kill(pid, signal.SIGTERM)
@@ -165,6 +170,7 @@ def test_cancelled_tunnel_close_reaps_the_process(fake, run, monkeypatch, during
 
         monkeypatch.setattr(TunnelHandle, "close", close)
         if during == "open_timeout":
+            fake.add_vm("s1")
             opening = make_backend(fake).open_tunnel("s1", free_port(), 18080)
             task = asyncio.ensure_future(opening)
             pid = await fake.started("tunnel")
@@ -304,6 +310,7 @@ class Service:
             "PATH": os.environ["PATH"],
             "HOME": str(fake.root),
             "COLAB_SERVE_COLAB_BINARY": str(fake.colab),
+            "COLAB_SERVE_GOOGLE_CLOUD_PROJECT": PROJECT,
             "COLAB_SERVE_SSH_IDENTITY_PATH": str(fake.root / "no-key"),
             "COLAB_SERVE_LOCAL_TUNNEL_PORT": str(free_port()),
             "COLAB_SERVE_GRACEFUL_SHUTDOWN_SECONDS": str(graceful),
@@ -370,10 +377,12 @@ async def test_service_stopped_while_allocating(fake, service, allocation_finish
         assert response.status_code == 503
         if allocation_finishes:
             await asyncio.sleep(1.5)
+            assert is_alive(pid) and s.process.poll() is None
             fake.let_go("new")
         await s.exited_within(began, 6)
     assert not is_alive(pid)
     if allocation_finishes:
+        assert fake.pids("new", "end") == [pid]
         assert fake.leaked == []
     else:
         (name,) = fake.leaked

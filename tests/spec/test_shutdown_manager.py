@@ -334,7 +334,7 @@ async def test_ac12_budget_expires_without_final_flag(env, caplog, case):
     assert m.state == RuntimeState.STOPPED
     matching = [r.getMessage() for r in error_records(caplog) if name in r.getMessage()]
     assert matching, "no ERROR record names the remaining session"
-    assert any("colab sessions" in text for text in matching)
+    assert any("colab-serve stop --force-colab" in text for text in matching)
     b.gates[case].set()
     await eventually(lambda: not b.server, 1, "session removed after the gate opened")
     assert_clean(b, m)

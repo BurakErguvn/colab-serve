@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -31,6 +32,7 @@ from colab_serve.colab_driver import (
     QuotaUnavailableError,
 )
 from colab_serve.config import Settings
+from tests.api_fakes import PROJECT
 from tests.orphan_fakes import OrphanCommands
 from tests.shutdown_fakes import free_port, is_alive
 
@@ -40,6 +42,7 @@ def _clean_environment(monkeypatch):
     for name in list(os.environ):
         if name.upper().startswith("COLAB_SERVE_"):
             monkeypatch.delenv(name)
+    monkeypatch.setenv("COLAB_SERVE_GOOGLE_CLOUD_PROJECT", PROJECT)
 
 
 @pytest.fixture
@@ -78,13 +81,16 @@ async def test_sessions_of_others_are_left_alone(fake):
     owner = fake.run_owner("alive", "alive")
     fake.run_owner("dead")
     fake.run_owner("unnamed")
-    (fake.root / "known" / "unnamed").unlink()
-    for place in ("server", "known"):
-        (fake.root / place / "cserve-l4-abcdef").touch()  # looks like ours, but has no record
+    sessions_file = Path(os.environ["HOME"]) / ".config" / "colab-cli" / "sessions.json"
+    sessions = json.loads(sessions_file.read_text())
+    del sessions["unnamed"]  # `colab sessions` does this if the old API does not know the VM
+    assert "dead" in sessions
+    sessions_file.write_text(json.dumps(sessions))
+    fake.add_vm("cserve-l4-abcdef")  # looks like ours, but has no record
     backend = make_backend(fake)
     await backend.create_session("mine", "L4", False)
     try:
-        assert await found(backend) == ["dead"]
+        assert await found(backend) == ["dead", "unnamed"]
         assert await found(make_backend(fake)) == []
         owner.kill()
         owner.wait()
@@ -310,8 +316,7 @@ async def test_cancelled_stop_and_create_give_the_session_back(fake):
     with pytest.raises(asyncio.CancelledError):
         await creating
     # `colab new` may have finished just before it was killed.
-    for place in ("server", "known"):
-        (fake.root / place / "s2").touch()
+    fake.add_vm("s2")
     assert await found(backend) == ["s2"]
 
 
@@ -333,14 +338,15 @@ async def test_stop_cancelled_while_closing_the_tunnel_gives_the_session_back(fa
 async def test_no_record_remains_for_a_session_that_does_not_exist(fake):
     backend = make_backend(fake)
     await backend.create_session("s1", "L4", False)
-    (fake.root / "known" / "s1").unlink()
+    (fake.root / "server" / "s1").unlink()
     await backend.stop_session("s1")
+    assert len(fake.pids("stop")) == 1
     assert fake.records == []
 
     fake.fail("new", "quota")
     with pytest.raises(QuotaUnavailableError):
         await backend.create_session("s2", "L4", False)
-    fake.fail("new", "Visit this URL in any browser")
+    (fake.root / "signed_out").touch()
     with pytest.raises(AuthRequiredError):
         await backend.create_session("s3", "L4", False)
     with pytest.raises(FileNotFoundError):
@@ -370,52 +376,52 @@ async def test_unusable_state_directory_only_warns(fake, caplog):
     assert fake.leaked == []
 
 
-# --- Output of `colab sessions` -------------------------------------------------------------
-
-
-async def test_session_lines_are_found_among_other_lines(fake):
-    fake.run_owner("s1")
-    output = fake.root / "sessions_output"
-    output.write_text(
-        "\n[colab] Notice: hi\n[colab] Pruned 1 stale local session(s).\n"
-        "[s1] gpu-a100-s-kkb | Hardware: A100 | Shape: High-RAM | Variant: GPU\n"
-    )
-    assert await found(make_backend(fake)) == ["s1"]
+# --- Answers of the Colab API ---------------------------------------------------------------
 
 
 async def test_no_active_sessions(fake):
-    (fake.root / "sessions_output").write_text(
-        "[colab] Pruned 1 stale local session(s).\n[colab] No active sessions found on server."
-    )
     assert await make_backend(fake).list_sessions() == []
 
 
-@pytest.mark.parametrize("output", ["", "s1 gpu RUNNING", "[colab] Notice: hi"])
-async def test_unknown_output_is_an_error(fake, output):
+@pytest.mark.parametrize(
+    "body",
+    [
+        "",
+        "<html>",
+        [],
+        {"runtimes": 5},
+        {"runtimes": None},
+        {"runtimes": ["runtimes/s1"]},
+        {"runtimes": [{}]},
+        {"runtimes": [{"name": "s1"}]},
+    ],
+)
+async def test_unknown_output_is_an_error(fake, body):
     fake.run_owner("s1")
-    (fake.root / "sessions_output").write_text(output)
+    (fake.root / "fault_list").write_text(json.dumps({"http": 200, "body": body}))
     with pytest.raises(ColabDriverError):
         await make_backend(fake).list_sessions()
 
 
 async def test_failing_command_is_an_error(fake):
     fake.fail("sessions", "no net")
-    with pytest.raises(ColabDriverError, match="no net"):
+    with pytest.raises(ColabDriverError, match="503") as caught:
         await make_backend(fake).list_sessions()
+    assert "no net" not in str(caught.value)
 
 
-async def test_unnamed_gpu_session_is_reported_once_and_left_alone(fake, caplog):
+async def test_unknown_runtime_is_reported_once_and_left_alone(fake, caplog):
     caplog.set_level(logging.INFO)
-    (fake.root / "sessions_output").write_text(
-        "[?] gpu-x1 | Hardware: A100 | Shape: Standard | Variant: GPU\n"
-        "[?] m-cpu1 | Hardware: CPU | Shape: Standard | Variant: DEFAULT\n"
+    fake.add_vm("nb1")
+    (fake.root / "server" / "cpu1").write_text(
+        json.dumps({"variant": "VARIANT_CPU", "accelerator": "NONE"})
     )
     backend = make_backend(fake)
     assert await backend.list_sessions() == []
     assert await backend.list_sessions() == []
-    (message,) = [r.getMessage() for r in caplog.records if "gpu-x1" in r.getMessage()]
-    assert "colab stop -s gpu-x1" in message
-    assert "m-cpu1" not in caplog.text
+    (message,) = [r.getMessage() for r in caplog.records if "nb1" in r.getMessage()]
+    assert "https://colab.research.google.com" in message
+    assert "cpu1" not in caplog.text
     assert fake.pids("stop") == []
 
 
@@ -434,6 +440,7 @@ async def test_tunnel_avoids_a_port_that_is_in_use(fake):
 
     server = HTTPServer(("127.0.0.1", 0), Impostor)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    fake.add_vm("s1")
     try:
         backend = make_backend(fake)
         handle = await backend.open_tunnel("s1", server.server_port, 18080, force=True)
@@ -459,6 +466,7 @@ async def test_listener_on_all_addresses_is_noticed_where_bind_allows_it(fake, m
             except OSError:
                 pass  # macOS lets 127.0.0.1 be bound next to a listener on 0.0.0.0
 
+    fake.add_vm("s1")
     with socket.create_server(("0.0.0.0", 0)) as listener:
         port = listener.getsockname()[1]
         monkeypatch.setattr(
@@ -513,6 +521,7 @@ def start_service(fake):
         "HOME": str(fake.root),
         "COLAB_SERVE_PRESET": "devstral-small",
         "COLAB_SERVE_COLAB_BINARY": str(fake.colab),
+        "COLAB_SERVE_GOOGLE_CLOUD_PROJECT": PROJECT,
         "COLAB_SERVE_SSH_IDENTITY_PATH": str(fake.root / "no-key"),
         "COLAB_SERVE_STATE_DIR": str(fake.state),
         "COLAB_SERVE_LOCAL_TUNNEL_PORT": str(tunnel_port),

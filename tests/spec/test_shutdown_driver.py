@@ -104,6 +104,7 @@ async def test_ac20_cancelling_open_tunnel_kills_the_ssh_process(tmp_path, monke
     render_colab(workdir)
     use_fake_ssh(monkeypatch, workdir, tmp_path / "sshbin")
     backend = make_backend(workdir)
+    (workdir / "server" / "s1").touch()
     hold(workdir, "tunnel")
     try:
         task = asyncio.ensure_future(backend.open_tunnel("s1", free_port(), 18080))
@@ -166,6 +167,7 @@ def test_ac28_tunnel_survives_signals_and_close_still_ends_it(tmp_path, monkeypa
     workdir = tmp_path / "fake"
     render_colab(workdir)
     use_fake_ssh(monkeypatch, workdir, tmp_path / "sshbin")
+    (workdir / "server" / "s1").touch()
     port = free_port()
 
     async def body():

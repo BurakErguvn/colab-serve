@@ -18,7 +18,7 @@
 flowchart LR
     H["OpenCode / Pi / Agent'lar"] -->|"OpenAI API\n(model + reasoning_effort)"| P["colab-serve\nYerel Proxy (127.0.0.1:8000)"]
     P --> S["İç Otomatik Ölçekleyici\n(Burst Toplama · GPU Seçimi · Terfi · 10 dk Idle Kapanma)"]
-    S -->|"colab new / exec / stop\nssh --proxy-mode tüneli"| VM["Google Colab GPU VM\n(L4 · A100 · G4)"]
+    S -->|"Colab API: açma / silme\ncolab ssh: kurulum ve tünel"| VM["Google Colab GPU VM\n(L4 · A100 · G4)"]
     HF["Hugging Face Hub\n(hf_transfer ile GGUF)"] -->|"~1-2 dk taze indirme\nyerel NVMe SSD'ye"| VM
     VM -->|"127.0.0.1:18080\nllama-server"| P
 ```
@@ -31,7 +31,7 @@ Daha ayrıntılı diyagramlar (İngilizce): [docs/model](docs/model/README.md).
 
 ## Öne Çıkan Özellikler
 
-- **Sıfıra Ölçeklenme (10 Dakika Idle Kapanma):** İlk istekte Colab GPU VM'i otomatik açar, aktif istek kalmadıktan **10 dakika** (`600s`, ayarlanabilir) sonra `colab stop` ile kapatır. Her oturumun başında/sonunda `colab usage` farkını loglar.
+- **Sıfıra Ölçeklenme (10 Dakika Idle Kapanma):** İlk istekte Colab GPU VM'i otomatik açar, aktif istek kalmadıktan **10 dakika** (`600s`, ayarlanabilir) sonra siler. Her oturumun başında/sonunda `colab usage` farkını loglar.
 - **İç Otomatik GPU Ölçekleyici:**
   - **Soğuk başlangıçta burst toplama (`2.5 sn`):** Orkestratör aynı anda 8 agent gönderdiğinde ilk 2.5 saniyede istekleri toplayıp `L4`'e hiç uğramadan doğrudan `G4`/`A100` açar.
   - **Otomatik katman seçimi:**
@@ -53,7 +53,8 @@ Daha ayrıntılı diyagramlar (İngilizce): [docs/model](docs/model/README.md).
 
 - **Linux veya macOS**, `ssh` istemcisi ve bir SSH anahtarı (ör. `~/.ssh/id_ed25519`, yoksa `ssh-keygen -t ed25519` ile oluşturabilirsiniz).
 - [`uv`](https://docs.astral.sh/uv/) ve **Python 3.15+** (yoksa `uv` kendisi indirir).
-- Resmi **[`google-colab-cli`](https://github.com/googlecolab/google-colab-cli)** (`uv tool install google-colab-cli`) ve GPU kredisi bulunan bir Google Colab hesabı (Colab Pro / Google AI Pro / Ultra).
+- Resmi **[`google-colab-cli`](https://github.com/googlecolab/google-colab-cli)** (`uv tool install google-colab-cli==0.8.1`; colab-serve bu sürümle denendi) ve GPU kredisi bulunan bir Google Colab hesabı (Colab Pro / Google AI Pro / Ultra).
+- Colab API'si açık bir **Google Cloud projesi**. Ücretsizdir, faturalama hesabı gerekmez; Hızlı Başlangıç'ın 3. adımında kurulur.
 
 ---
 
@@ -75,13 +76,29 @@ Terminalde bir kez Google OAuth girişini tamamlayın (token sistem keyring'inde
 colab whoami
 ```
 
-### 3. Ortam Kontrolü
+### 3. Tek Seferlik Google Cloud Projesi
+
+colab-serve GPU'ları resmî [Colab API](https://developers.google.com/colab/api/reference/rest)'siyle ister; bu API bir Google Cloud projesi gerektirir. Proje yoksa colab-serve GPU istemez.
+
+1. Colab'da kullandığınız Google hesabıyla [bir proje oluşturun](https://console.cloud.google.com/projectcreate). Faturalama hesabı gerekmez.
+2. Proje seçiliyken [Colab API sayfasını](https://console.cloud.google.com/apis/library/colaboratory.googleapis.com) açıp **Enable** (Etkinleştir) düğmesine basın.
+3. Projenin görünen adını değil, **kimliğini** (Project ID) `colab-serve` klasöründeki `.env` dosyasına yazın:
+
+```bash
+COLAB_SERVE_GOOGLE_CLOUD_PROJECT=proje-kimliginiz
+```
+
+### 4. Ortam Kontrolü
 
 ```bash
 uv run colab-serve check
 ```
 
-### 4. Yerel OpenAI Proxy'yi Başlatma
+Bu komut oturumlarınızı Colab API'sine de sorar. GPU açmaz.
+
+Arka plan servisi (6. adım) zaten kuruluysa önce `uv run colab-serve service restart` çalıştırın: çalışan servis `.env` değişikliklerini görmez.
+
+### 5. Yerel OpenAI Proxy'yi Başlatma
 
 **Varsayılan hazır profil (`Qwen4-35B-A3B`):**
 
@@ -138,7 +155,7 @@ OpenAI-uyumlu API artık `http://127.0.0.1:8000/v1` adresinde hazırdır.
 | `gpt-oss-120b` | 117B MoE (5.1B aktif) | ~65 GB | `G4` | `low/medium/high` | `unsloth/gpt-oss-120b-GGUF` |
 | `llama-4-scout` | 109B MoE (17B aktif) | ~60 GB | `G4` | kapalı | `unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF` |
 
-### 5. Bilgisayar Açılışında Otomatik Başlatma (Arka Plan Servisi)
+### 6. Bilgisayar Açılışında Otomatik Başlatma (Arka Plan Servisi)
 
 Yerel proxy'nin bilgisayar her açıldığında otomatik başlamasını sağlayabilirsiniz (Linux `systemd --user` & macOS `launchd`) — **boşta dururken sıfır Colab kredisi harcar**:
 
@@ -157,7 +174,7 @@ uv run colab-serve service restart
 uv run colab-serve service uninstall
 ```
 
-Servis durdurulunca süren yanıtlara bitmeleri için en çok 30 saniye verilir, GPU bekleyen istekler `503` alır ve Colab oturumu kapatılır. Bu en çok yaklaşık 40 saniye sürer. Colab bu sürede yanıt vermezse günlükte, `colab sessions` ile bakılacak oturumun adı yazar.
+Servis durdurulunca süren yanıtlara bitmeleri için en çok 30 saniye verilir, GPU bekleyen istekler `503` alır ve Colab oturumu kapatılır. Bu en çok yaklaşık 40 saniye sürer. Colab bu sürede yanıt vermezse günlükte oturumun adı yazar; `colab-serve stop --force-colab` onu kapatır.
 
 colab-serve çökerse ya da elektrik kesilirse Colab oturumu açık kalabilir. Yeniden başlayan colab-serve ikinci bir GPU istemeden ona bağlanır; oturum güncel ayarlara uymuyorsa kapatır. Yalnızca kendi kaydettiği oturumlara dokunur; not defterlerine ve elle açtığınız oturumlara dokunmaz. `colab-serve service restart` olağan bir durdurmadır, GPU'yu da kapatır.
 
@@ -190,7 +207,8 @@ uv run colab-serve status
 # Aktif Colab GPU oturumunu anında kapat
 uv run colab-serve stop
 
-# Acil temizlik: bu bilgisayardan adla açılmış bütün Colab oturumlarını (elle açtıklarınız dahil) kapat
+# Acil temizlik: colab-serve'in kaydettiği bütün oturumları kapat, ardından `colab stop --all` çalıştır;
+# bu ikincisi `colab` ile elle açtıklarınızı da kapatır
 uv run colab-serve stop --force-colab
 ```
 
