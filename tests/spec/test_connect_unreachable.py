@@ -78,7 +78,8 @@ async def test_ac12_the_request_is_sent_again_over_a_reopened_tunnel(path, strea
 
 async def test_ac13_requests_that_fail_together_share_one_reconnect():
     """Each request judges the tunnel it used itself, and all of them reopen it only once."""
-    async with serving(answering(), sse_keepalive_seconds=5) as (app, m, b):
+    up = answering()
+    async with serving(up, sse_keepalive_seconds=5) as (app, m, b):
         await idle_session(m)
         p = cut(m)
         calls = [Call(app, CHAT, {**MSG, "stream": i % 2 == 0}) for i in range(5)]
@@ -91,6 +92,7 @@ async def test_ac13_requests_that_fail_together_share_one_reconnect():
             await finish(call)
             assert call.status == 200
             assert call.body.endswith(b"{}"), call.body
+        assert up.requests == 5
         assert b.n("reconnect") == 1
         assert b.n("create") == 1
         assert m.in_flight == 0

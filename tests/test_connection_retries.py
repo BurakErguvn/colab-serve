@@ -170,8 +170,10 @@ async def test_shutdown_between_first_attempts(retry, drain):
     assert (status["state"], status["active_session"], status["queued"]) == ("starting", None, 3)
     if drain:
         m.begin_drain()
+        await assert_rejected(*requests)  # before shutdown() could do it
     await within(m.shutdown(final=drain))
-    await assert_rejected(*requests)
+    if not drain:
+        await assert_rejected(*requests)
     assert len(b.times) == 1
     assert_stopped(b, m)
 
