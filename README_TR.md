@@ -45,7 +45,7 @@ Daha ayrıntılı diyagramlar (İngilizce): [docs/model](docs/model/README.md).
   - **Soğuk başlangıçta burst toplama (`2.5 sn`):** Birlikte gelen istekler tek açılışı paylaşır; GPU'nun ne kadar context sunması gerektiğini aralarındaki en uzun prompt belirler.
   - **Otomatik fallback:** Colab bir GPU'yu vermezse önce daha ucuz uygun kartlar (en yakın düzeyden başlayarak), sonra daha pahalı olanlar denenir. Bekleyen en uzun prompt'a context'i yetmeyen kartlar en sona kalır. Verilmeyen kart bir süre atlanır.
 - **VPS / FRP / Caddy Yok:** Resmi `google-colab-cli`'nin `colab ssh --proxy-mode` özelliğini OpenSSH `ProxyCommand` olarak kullanır ve uzak `127.0.0.1:18080` portunu doğrudan yerel `127.0.0.1:18080` portuna tüneller.
-- **Hızlı Soğuk Başlatma:** `ggml-org/llama.cpp` GitHub Release'lerinden hazır Ubuntu CUDA binary'sini ve Hugging Face Hub'dan `huggingface_hub` ile GGUF dosyalarını doğrudan Colab yerel NVMe SSD'sine indirir (L4'te ölçülen toplam açılış yaklaşık 2–4,5 dk; yavaş Google Drive FUSE darboğazı yok).
+- **Hızlı Soğuk Başlatma:** `ggml-org/llama.cpp` GitHub Release'lerinden hazır Ubuntu CUDA binary'sini ve Hugging Face Hub'dan `huggingface_hub` ile GGUF dosyalarını doğrudan Colab yerel NVMe SSD'sine indirir (L4'te ölçülen toplam açılış yaklaşık 2–4,5 dk; yavaş Google Drive FUSE darboğazı yok). Her yeni GPU'ya en yeni llama.cpp sürümü kurulur. Bir sürüm sorun çıkarırsa `COLAB_SERVE_LLAMA_CPP_VERSION` ile eskisini seçebilirsiniz.
 - **Yerleşik Düşünme Gücü Ayarı (`Qwen4-35B-A3B`):** `reasoning_effort` (`off`/`none`, `low`, `high`, `xhigh`), `preserve_thinking`, opsiyonel model alias'ları (`qwen4-35b-a3b:low`, `:high`, `:xhigh`, `:off`) ve istemci elle ezmediyse Qwen4'ün resmi sampling parametrelerini otomatik uygular.
 - **Benchmark:** Canlı çalıştırdığımız modellerin hızı, kodlama puanı ve CU maliyeti [docs/benchmarks.md](docs/benchmarks.md) dosyasında (İngilizce).
 - **Herhangi Bir GGUF Modeli:** CLI bayrakları veya `.env` ile Llama, DeepSeek, Gemma, Mistral ya da Qwen3/4 GGUF modellerini tek komutla çalıştırabilirsiniz.
@@ -224,7 +224,7 @@ uv run colab-serve stop --force-colab
 | Uç | Metod | Açıklama |
 | :--- | :---: | :--- |
 | `/health` | `GET` | Hafif proxy ve oturum durumu |
-| `/admin/status` | `GET` | Aktif GPU, VRAM, slotlar, soğuk başlatma süreleri ve CU geçmişi |
+| `/admin/status` | `GET` | Aktif GPU, VRAM, slotlar, llama.cpp sürümü, soğuk başlatma süreleri ve CU geçmişi |
 | `/admin/prewarm` | `POST` | İlk istekten önce GPU açar, örneğin `{"agents": 8, "context": 65536}`. `agents`, L4'ün slotlarından çoksa önce daha büyük GPU istenir. Çalışan GPU olduğu gibi kalır |
 | `/admin/shutdown` | `POST` | Aktif Colab VM'ini anında kapat |
 

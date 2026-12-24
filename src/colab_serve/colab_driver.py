@@ -146,6 +146,7 @@ class BootstrapResult:
     download_sec: float
     load_sec: float
     pid: int | None = None
+    llama_cpp_version: str | None = None
 
 
 @dataclass
@@ -616,6 +617,8 @@ class ColabCLIBackend:
         ]
         if self._settings.enable_reasoning_controls:
             env_vars.append(f"DEFAULT_REASONING_EFFORT={self._settings.default_reasoning_effort}")
+        if self._settings.llama_cpp_version:
+            env_vars.append(f"LLAMA_CPP_VERSION={self._settings.llama_cpp_version}")
         return env_vars
 
     def _bootstrap_digest(self, tier: GPUTierConfig) -> str:
@@ -692,6 +695,7 @@ class ColabCLIBackend:
                     download_sec=float(payload.get("download_sec", 0.0)),
                     load_sec=float(payload.get("load_sec", 0.0)),
                     pid=payload.get("pid"),
+                    llama_cpp_version=payload.get("llama_cpp_version"),
                 )
                 record = {
                     "tier": tier.name,

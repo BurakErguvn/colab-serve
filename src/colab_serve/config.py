@@ -26,6 +26,7 @@ MODEL_FIELDS = (
     "enable_anti_loop",
     "default_reasoning_effort",
     "gpu_tiers",
+    "llama_cpp_version",
 )
 
 
@@ -33,6 +34,17 @@ def clean_project_id(value: str | None) -> str | None:
     """Return a Google Cloud project ID without surrounding spaces, or None if it cannot be one."""
     value = (value or "").strip()
     return value if re.fullmatch(r"[a-z0-9.:-]+", value) else None
+
+
+def check_llama_cpp_version(value: str | None) -> str | None:
+    """Return a llama.cpp release without surrounding spaces, or None if none is given."""
+    version = (value or "").strip()
+    if version and not re.fullmatch(r"b[0-9]+", version):
+        raise ValueError(
+            f"COLAB_SERVE_LLAMA_CPP_VERSION={value} is not a llama.cpp release such as b13689. "
+            "Leave it unset for the newest release."
+        )
+    return version or None
 
 
 class GPUTierConfig(BaseModel):
@@ -117,6 +129,9 @@ class Settings(BaseSettings):
     upstream_model_alias: str = "Qwen4-35B-A3B"
 
     gpu_tiers: dict[str, GPUTierConfig] = Field(default_factory=dict)
+
+    # llama.cpp release that runs on the GPU, for example b13689. None: the newest one.
+    llama_cpp_version: Annotated[str | None, AfterValidator(check_llama_cpp_version)] = None
 
     _model_profile: ModelProfile | None = PrivateAttr(default=None)
 
