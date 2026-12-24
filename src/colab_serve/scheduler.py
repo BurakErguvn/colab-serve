@@ -67,6 +67,7 @@ class SessionHistoryEntry:
     cu_after: float | None = None
     cu_delta: float | None = None
     est_cu_per_hour: float | None = None
+    llama_cpp_version: str | None = None
 
 
 @dataclass(eq=False)
@@ -390,7 +391,12 @@ class ColabRuntimeManager:
             tunnel=tunnel,
             started_at=orphan.started_at if orphan.started_at is not None else time.time(),
         )
-        logger.info("Session %s READY again: %s", owned.name, orphan.bootstrap.gpu_name)
+        logger.info(
+            "Session %s READY again: %s, llama.cpp %s",
+            owned.name,
+            orphan.bootstrap.gpu_name,
+            orphan.bootstrap.llama_cpp_version,
+        )
         return owned
 
     async def _run_adoption(self, gen: int) -> None:
@@ -819,7 +825,8 @@ class ColabRuntimeManager:
                     usage_at_start=usage_before,
                 )
                 logger.info(
-                    "Session %s READY: %s (%d MiB VRAM), slots=%d, ctx=%d, dl=%.1fs, load=%.1fs",
+                    "Session %s READY: %s (%d MiB VRAM), slots=%d, ctx=%d, dl=%.1fs, load=%.1fs, "
+                    "llama.cpp %s",
                     session_name,
                     bootstrap.gpu_name,
                     bootstrap.vram_mib,
@@ -827,6 +834,7 @@ class ColabRuntimeManager:
                     bootstrap.total_ctx,
                     bootstrap.download_sec,
                     bootstrap.load_sec,
+                    bootstrap.llama_cpp_version,
                 )
                 return owned
             except Exception:
@@ -888,6 +896,7 @@ class ColabRuntimeManager:
             cu_after=cu_after,
             cu_delta=cu_delta,
             est_cu_per_hour=est_rate,
+            llama_cpp_version=session.bootstrap.llama_cpp_version,
         )
         self._history.append(entry)
         if len(self._history) > 20:
@@ -1096,6 +1105,7 @@ class ColabRuntimeManager:
                 "offload_engram_cpu": b.offload_engram_cpu,
                 "download_sec": b.download_sec,
                 "load_sec": b.load_sec,
+                "llama_cpp_version": b.llama_cpp_version,
                 "tunnel_url": self._active.tunnel.base_url,
                 "uptime_sec": round(time.time() - self._active.started_at, 1),
             }
@@ -1124,6 +1134,7 @@ class ColabRuntimeManager:
                     "cu_after": h.cu_after,
                     "cu_delta": h.cu_delta,
                     "est_cu_per_hour": h.est_cu_per_hour,
+                    "llama_cpp_version": h.llama_cpp_version,
                 }
                 for h in self._history
             ],

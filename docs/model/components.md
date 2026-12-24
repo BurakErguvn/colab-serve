@@ -40,7 +40,7 @@ Steps 3 to 8 happen only when no GPU is running. Otherwise the request goes from
 - **Colab driver** turns those decisions into calls of the bridge, the `colab` CLI and `ssh`. It keeps a small record of every session it creates in `~/.local/state/colab-serve`, locked while the process runs. After a crash, the record shows which sessions belong to colab-serve and can be adopted or stopped. Other Colab sessions are never touched.
 - **Colab API bridge** creates, lists and deletes VMs through the official [Colab API](https://developers.google.com/colab/api/reference/rest). It is a separate script that runs with the Python of the installed `colab` CLI, so that it can use the sign-in of that CLI. It writes the address and the one-hour token of a VM into the CLI's own session file, where `colab upload` and `colab ssh` read them; it does so again before every new tunnel. The bridge can be removed once the CLI uses the official API itself.
 - **SSH tunnel** makes `llama-server` on the VM reachable at a port on your computer. That port accepts connections only from your own computer.
-- **Bootstrap script** is stored as text inside `remote_bootstrap.py` and runs on the VM. It downloads `llama-server` from GitHub and the model from Hugging Face.
+- **Bootstrap script** is stored as text inside `remote_bootstrap.py` and runs on the VM. It downloads `llama-server` from GitHub (the newest llama.cpp release, or the one chosen in the settings), checks its SHA-256, and downloads the model from Hugging Face.
 
 ## Where the code is
 

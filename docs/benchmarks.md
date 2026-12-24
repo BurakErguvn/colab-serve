@@ -58,6 +58,8 @@ Several requests at the same time, with MTP depth 3, 4 slots of 32K and a `q4_0`
 
 "Total speed" includes the wait for the first token. The full data is in [issue #9](https://github.com/BurakErguvn/colab-serve/issues/9#issuecomment-7990490334).
 
+Two prompts of about 64K tokens at the same time, with the default settings (2 slots of 64K, no MTP), 2026-12-23, llama.cpp b13663: both were answered correctly, and the memory was sufficient. The first token arrived after 32 s and 60 s.
+
 ### Start time and cost
 
 - From the request to a ready model: 2.5-4.5 minutes in eight starts (2026-12-11 to 2026-12-24). About 90 s of that is the model download.

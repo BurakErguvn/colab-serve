@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `COLAB_SERVE_LLAMA_CPP_VERSION`, to install a chosen llama.cpp release instead of the newest one ([#14](https://github.com/BurakErguvn/colab-serve/issues/14)). The release in use is shown in the log and, as `llama_cpp_version`, in `/admin/status`.
 - `COLAB_SERVE_GOOGLE_CLOUD_PROJECT`, the Google Cloud project used for the Colab API. `colab-serve check` tests it without starting a GPU, and `colab-serve service install` passes it on to the service.
 - **Streaming clients get a keepalive comment (`: keepalive`) after every 10 seconds of silence** ([#1](https://github.com/BurakErguvn/colab-serve/issues/1)), while a GPU starts, while the model reads a long prompt, and between tokens. SSE clients ignore it. Change the interval with `COLAB_SERVE_SSE_KEEPALIVE_SECONDS`; `0` turns it off.
 - `docs/benchmarks.md`, with the measured speed, coding score and cost of the models that have been run live.
@@ -36,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The settings `COLAB_SERVE_PROMOTE_QUEUE_THRESHOLD` and `COLAB_SERVE_DRAIN_TIMEOUT_SECONDS`, and the state `promoting` in `/health` and `/admin/status`. If the settings are still in your `.env`, they have no effect.
 
 ### Fixed
+- **Installing llama.cpp on the GPU machine is more robust** ([#14](https://github.com/BurakErguvn/colab-serve/issues/14)). A release whose files are still being uploaded is skipped, the SHA-256 of the downloaded files is checked, and a download that stalls for 60 seconds no longer keeps the GPU running. If the installation fails, the error names the release and the file.
 - **A new GPU is no longer given up after one failed connection attempt** ([#39](https://github.com/BurakErguvn/colab-serve/issues/39)). colab-serve now tries to connect for about 60 seconds before it stops the GPU. The log shows what `ssh` reported for each failed attempt, without tokens and Colab host names.
 - **A request sent just after the SSH tunnel has died no longer gets a `502`** ([#40](https://github.com/BurakErguvn/colab-serve/issues/40)). If no connection could be made, colab-serve reopens the tunnel and sends the request once more. A request that may already have reached the model is not sent again.
 - **Model settings from the environment and `.env` are no longer ignored** ([#29](https://github.com/BurakErguvn/colab-serve/issues/29)). `serve` and `plan` replaced several of them with the values of the preset, for example `COLAB_SERVE_ENABLE_ENGRAM_OFFLOAD`, `COLAB_SERVE_DEFAULT_REASONING_EFFORT` and `COLAB_SERVE_GPU_TIERS`. A flag still wins, and `--preset` also replaces a model repo or name from the environment. A setting that had no effect until now may start to work, so check your `.env`.

@@ -191,6 +191,7 @@ def build_llama_server_cmd(
 _REMOTE_BOOTSTRAP_TEMPLATE = r'''#!/usr/bin/env python3
 """Remote Colab VM bootstrapper for colab-serve via llama-server."""
 
+import hashlib
 import json
 import os
 import re
@@ -218,6 +219,9 @@ REQ_OFFLOAD_ENGRAM = (
 KV_CACHE_TYPE = os.environ.get("KV_CACHE_TYPE", "q8_0")
 DEFAULT_EFFORT = os.environ.get("DEFAULT_REASONING_EFFORT") or None
 HF_TOKEN = os.environ.get("HF_TOKEN") or None
+LLAMA_CPP_VERSION = os.environ.get("LLAMA_CPP_VERSION") or None  # None: the newest release
+OTHER_VERSION = "Set COLAB_SERVE_LLAMA_CPP_VERSION to use another llama.cpp release."
+installed_version = None  # set by ensure_llama_server
 
 LLAMA_DIR = Path("/content/llama-bin")
 MODEL_DIR = Path("/content/models") / QUANT
@@ -324,55 +328,103 @@ def find_llama_server(root: Path):
     return None
 
 
-def _download_and_extract(name: str, url: str, dest: Path) -> None:
+def fetch_releases() -> list:
+    """Return the newest releases, or only the one that the user has chosen."""
+    query = f"/tags/{LLAMA_CPP_VERSION}" if LLAMA_CPP_VERSION else "?per_page=10"
+    req = urllib.request.Request(
+        "https://api.github.com/repos/ggml-org/llama.cpp/releases" + query,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "colab-serve"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            found = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        if LLAMA_CPP_VERSION and getattr(exc, "code", None) == 404:
+            raise RuntimeError(
+                f"llama.cpp {LLAMA_CPP_VERSION} does not exist: {exc}. {OTHER_VERSION}"
+            ) from exc
+        # Another version would not help: the names of its files come from the same API.
+        raise RuntimeError(
+            "Could not get the llama.cpp releases from api.github.com: "
+            f"{str(exc) or repr(exc)}. Try again later."
+        ) from exc
+    return [found] if LLAMA_CPP_VERSION else found
+
+
+def select_files(release: dict, cuda_major):
+    """Return the two files to install as (name, url, digest), and what is missing, if anything."""
+    # GitHub lists a file before its upload has finished.
+    assets = [a for a in release.get("assets", []) if a.get("state", "uploaded") == "uploaded"]
+    main_file = select_cuda_asset_url(assets, cuda_major)
+    if main_file is None:
+        return [], f"it has no llama-{release['tag_name']}-bin-ubuntu-cuda-*-x64.tar.gz"
+    # Without the CUDA libraries, the model could silently run on the CPU.
+    cudart = select_matching_cudart_asset_url(assets, main_file[0])
+    if cudart is None:
+        return [], f"it has no cudart-{main_file[0]}"
+    digests = {a.get("name"): a.get("digest") for a in assets}
+    return [(name, url, digests[name]) for name, url in (main_file, cudart)], None
+
+
+def download_file(name: str, url: str, digest) -> None:
+    """Download a file into LLAMA_DIR and compare it with its digest from the GitHub API."""
     log(f"Downloading {name} ...")
-    dest.mkdir(parents=True, exist_ok=True)
-    tarball_path = dest / name
-    urllib.request.urlretrieve(url, tarball_path)
+    sha256 = hashlib.sha256()
+    with urllib.request.urlopen(url, timeout=60) as resp, open(LLAMA_DIR / name, "wb") as out:
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            sha256.update(chunk)
+            out.write(chunk)
+    if not (digest or "").startswith("sha256:"):
+        log(f"GitHub gives no SHA-256 for {name}, so the download is not checked.")
+    elif digest != "sha256:" + sha256.hexdigest():
+        raise RuntimeError("the download is damaged, its SHA-256 is not the one that GitHub gives")
+
+
+def extract_file(name: str) -> None:
     log(f"Extracting {name} ...")
-    with tarfile.open(tarball_path, "r:gz") as tf:
-        tf.extractall(dest)
-    tarball_path.unlink(missing_ok=True)
+    with tarfile.open(LLAMA_DIR / name, "r:gz") as tf:
+        tf.extractall(LLAMA_DIR)
+    (LLAMA_DIR / name).unlink()
 
 
 def ensure_llama_server(cuda_major) -> Path:
-    existing = find_llama_server(LLAMA_DIR) if LLAMA_DIR.exists() else None
-    if existing is not None:
-        log(f"Reusing existing llama-server at {existing}")
-        return existing
+    global installed_version
+    if LLAMA_DIR.exists():  # the version of what is in there is unknown
+        shutil.rmtree(LLAMA_DIR)
+    LLAMA_DIR.mkdir(parents=True)
 
-    log("Fetching recent ggml-org/llama.cpp releases metadata...")
-    req = urllib.request.Request(
-        "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10",
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "colab-serve"},
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        releases = json.loads(resp.read().decode("utf-8"))
-
-    chosen_assets = None
-    chosen_main = None
-    for rel in releases:
-        assets = rel.get("assets", [])
-        picked = select_cuda_asset_url(assets, cuda_major)
-        if picked is not None:
-            chosen_assets = assets
-            chosen_main = picked
-            log(f"Selected release {rel.get('tag_name')}: {picked[0]}")
+    skipped = []
+    for release in fetch_releases():
+        version = release["tag_name"]
+        files, missing = select_files(release, cuda_major)
+        if missing is None:
             break
+        skipped.append(f"llama.cpp {version} cannot be installed: {missing}")
+        log(skipped[-1])
+    else:
+        raise RuntimeError(f"{'; '.join(skipped) or 'GitHub lists no llama.cpp release'}. {OTHER_VERSION}")
 
-    if chosen_main is None or chosen_assets is None:
-        raise RuntimeError("No Ubuntu x64 CUDA tarball found in recent ggml-org/llama.cpp releases.")
-
-    asset_name, asset_url = chosen_main
-    _download_and_extract(asset_name, asset_url, LLAMA_DIR)
-
-    cudart = select_matching_cudart_asset_url(chosen_assets, asset_name)
-    if cudart is not None:
-        _download_and_extract(cudart[0], cudart[1], LLAMA_DIR)
+    log(f"Installing llama.cpp {version}")
+    try:
+        for name, url, digest in files:
+            download_file(name, url, digest)
+        for name, _, _ in files:
+            extract_file(name)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not install llama.cpp {version}: {name}: {str(exc) or repr(exc)}. {OTHER_VERSION}"
+        ) from exc
 
     server_bin = find_llama_server(LLAMA_DIR)
     if server_bin is None:
-        raise RuntimeError(f"llama-server binary not found inside extracted {asset_name}")
+        raise RuntimeError(
+            f"Could not install llama.cpp {version}: {files[0][0]} contains no llama-server. "
+            + OTHER_VERSION
+        )
+    installed_version = version
     return server_bin
 
 
@@ -577,7 +629,11 @@ def main() -> None:
         env=env,
         start_new_session=True,
     )
-    load_sec = wait_for_health(proc, REMOTE_PORT, timeout_s=None)
+    try:
+        load_sec = wait_for_health(proc, REMOTE_PORT, timeout_s=None)
+    except Exception as exc:
+        # At the end, because colab-serve passes on only the last part of the output.
+        raise RuntimeError(f"{exc}\nThis was llama.cpp {installed_version}. {OTHER_VERSION}") from None
 
     summary = {
         "gpu_name": hw["gpu_name"],
@@ -591,6 +647,7 @@ def main() -> None:
         "download_sec": download_sec,
         "load_sec": load_sec,
         "pid": proc.pid,
+        "llama_cpp_version": installed_version,
     }
     print("BOOTSTRAP_OK:" + json.dumps(summary), flush=True)
 
