@@ -556,7 +556,7 @@ def install(monkeypatch):
         ({"GPU_TIERS": json.dumps(json.loads(A100_ONLY), indent=2)}, []),
         ({"MODEL_ID": ODD_NAME}, []),
         ({"MODEL_ID": "two\nlines"}, []),
-        ({"ENABLE_ANTI_LOOP": "false"}, []),
+        ({"ENABLE_ANTI_LOOP": "true"}, []),
         ({"HF_REPO": LLAMA}, PRESET_GLM),
         ({}, ["--model-id", ODD_NAME]),
         ({}, ["--model-id", "two\nlines"]),
@@ -569,6 +569,18 @@ def test_service_uses_the_settings_of_serve(give, install, platform, values, fla
     expected = result(serve(*flags))
     assert expected != default
     assert result(install(platform, *flags).settings()) == expected
+
+
+@pytest.mark.parametrize(
+    "values, enabled",
+    [({"ENABLE_ANTI_LOOP": "true"}, True), ({"ENABLE_ANTI_LOOP": "false"}, False), ({}, False)],
+)
+def test_repetition_penalty_is_off_unless_turned_on(give, install, values, enabled):
+    for source in ("environment", "dotenv"):
+        give(source, values)
+        assert serve().enable_anti_loop is enabled, source
+        for platform in ("linux", "darwin"):
+            assert install(platform).settings().enable_anti_loop is enabled, (source, platform)
 
 
 @PLATFORMS

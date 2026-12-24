@@ -110,7 +110,7 @@ class Settings(BaseSettings):
     default_quant: str | None = None
     hf_token: str | None = None
     enable_reasoning_controls: bool = True
-    enable_anti_loop: bool = True
+    enable_anti_loop: bool = False
     enable_engram_offload: bool = True
     default_reasoning_effort: ReasoningEffort = "high"
     default_context_per_agent: int = 65536
