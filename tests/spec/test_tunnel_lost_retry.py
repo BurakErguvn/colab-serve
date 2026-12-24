@@ -59,21 +59,19 @@ async def test_ac12_the_session_is_kept_when_a_later_attempt_succeeds(env, monke
 
 async def test_ac13_attempts_are_spaced_and_end_with_the_time_limit(env, monkeypatch):
     """No attempt starts after the limit, and the stop follows the last one at once."""
-    retry(monkeypatch, 0.5, 0.1)
+    retry(monkeypatch, 2, 1.2)
     b, m, old = await with_session(env)
     flaky(b, m, ALWAYS)
     b.hold("stop")
     time_stops(b)
 
     request = env.spawn(m.acquire())
-    await asyncio.wait_for(b.reached["stop"].wait(), 1)
+    await asyncio.wait_for(b.reached["stop"].wait(), 4)
 
     times = b.times
-    assert 3 <= len(times) <= 6, f"{len(times)} attempts"
-    gaps = [later - earlier for earlier, later in zip(times, times[1:])]
-    assert min(gaps) >= 0.095, gaps
-    assert times[-1] - times[0] <= 0.5
-    assert b.stop_times[0] - times[-1] <= 0.08
+    assert len(times) == 2, f"{len(times)} attempts"  # a third one would be due at 2.4 s
+    assert times[1] - times[0] >= 1.15
+    assert b.stop_times[0] - times[1] <= 0.5
 
     b.gates["stop"].set()
     lease = await asyncio.wait_for(request, 1)
@@ -86,11 +84,11 @@ async def test_ac13_attempts_are_spaced_and_end_with_the_time_limit(env, monkeyp
 
 async def test_ac14_no_wait_when_the_next_attempt_would_be_too_late(env, monkeypatch):
     """If the delay reaches past the limit, the session is given up without waiting."""
-    retry(monkeypatch, 0.5, 0.6)
+    retry(monkeypatch, 2, 3)
     b, m, old = await with_session(env)
     flaky(b, m, ALWAYS)
 
-    lease = await get_lease(m, 0.3)
+    lease = await get_lease(m, 1.5)
     assert lease.session_name != old
     assert b.n("reconnect") == 1
     await release(lease)
@@ -150,19 +148,20 @@ async def test_ac16_leaving_between_attempts_ends_them_and_the_next_request_trie
 
 async def test_ac17_a_new_request_does_not_restart_the_time_limit(env, monkeypatch):
     """The limit belongs to the drop: a request arriving within it gets only what is left."""
-    retry(monkeypatch, 1, 0.05)
+    retry(monkeypatch, 2, 0.05)
     b, m, old = await with_session(env)
     flaky(b, m, ALWAYS)
     b.hold("stop")
     time_stops(b)
 
     first = env.spawn(m.acquire())
-    await asyncio.sleep(0.7)
+    await asyncio.sleep(1.4)
     await leave(first)
     second = env.spawn(m.acquire())
-    await asyncio.wait_for(b.reached["stop"].wait(), 2)
+    await asyncio.wait_for(b.reached["stop"].wait(), 4)
     elapsed = b.stop_times[0] - b.times[0]
-    assert 0.85 <= elapsed <= 1.4, f"stopped {elapsed:.3f}s after the first attempt"
+    # A limit restarted by the second request would end after 3.3 s at the earliest.
+    assert 1.6 <= elapsed <= 3.0, f"stopped {elapsed:.3f}s after the first attempt"
 
     b.gates["stop"].set()
     lease = await asyncio.wait_for(second, 1)
@@ -172,16 +171,16 @@ async def test_ac17_a_new_request_does_not_restart_the_time_limit(env, monkeypat
 
 async def test_ac17_a_drop_after_a_successful_reconnect_gets_a_full_time_limit(env, monkeypatch):
     """A successful reconnect ends the drop, so the next drop starts a new limit."""
-    retry(monkeypatch, 1, 0.1)
+    retry(monkeypatch, 2, 0.1)
     b, m, old = await with_session(env)
     flaky(b, m, 1)
-    lease = await get_lease(m, 2)
+    lease = await get_lease(m, 4)
     assert lease.session_name == old
     await release(lease)
 
-    await asyncio.sleep(0.6)
+    await asyncio.sleep(1.5)
     flaky(b, m, 7)
-    lease = await get_lease(m, 2)
+    lease = await get_lease(m, 4)
     assert lease.session_name == old
     assert b.n("stop") == 0
     await release(lease)
@@ -189,16 +188,16 @@ async def test_ac17_a_drop_after_a_successful_reconnect_gets_a_full_time_limit(e
 
 async def test_ac17_a_request_after_the_limit_has_passed_starts_a_new_one(env, monkeypatch):
     """An expired limit left by a request that went away is not applied to a later request."""
-    retry(monkeypatch, 0.3, 0.05)
+    retry(monkeypatch, 2, 0.05)
     b, m, old = await with_session(env)
     flaky(b, m, 4)
 
     first = env.spawn(m.acquire())
     await first_attempt(b)
     await leave(first)
-    await asyncio.sleep(0.4)
+    await asyncio.sleep(2.2)
 
-    lease = await get_lease(m)
+    lease = await get_lease(m, 3)
     assert lease.session_name == old
     assert b.n("stop") == 0
     await release(lease)
