@@ -13,6 +13,21 @@ from colab_serve.catalog import ModelProfile, resolve_model_profile
 
 ReasoningEffort = Literal["off", "low", "medium", "high", "xhigh"]
 
+# The settings that choose the model and how it is served. The preset supplies those that are given
+# neither as a flag, nor in the environment, nor in `.env`.
+MODEL_FIELDS = (
+    "preset",
+    "hf_repo",
+    "model_id",
+    "upstream_model_alias",
+    "default_quant",
+    "enable_reasoning_controls",
+    "enable_engram_offload",
+    "enable_anti_loop",
+    "default_reasoning_effort",
+    "gpu_tiers",
+)
+
 
 def clean_project_id(value: str | None) -> str | None:
     """Return a Google Cloud project ID without surrounding spaces, or None if it cannot be one."""
@@ -104,8 +119,13 @@ class Settings(BaseSettings):
     gpu_tiers: dict[str, GPUTierConfig] = Field(default_factory=dict)
 
     _model_profile: ModelProfile | None = PrivateAttr(default=None)
+    _given_model_settings: dict[str, Any] = PrivateAttr(default_factory=dict)
 
     def model_post_init(self, __context: Any) -> None:
+        # Kept apart, because the next line also sets the fields that were not given.
+        self._given_model_settings = {
+            name: getattr(self, name) for name in MODEL_FIELDS if name in self.model_fields_set
+        }
         self.recompute_profile_and_tiers(explicit_fields=set(self.model_fields_set))
 
     def recompute_profile_and_tiers(self, explicit_fields: set[str] | None = None) -> None:
@@ -132,7 +152,7 @@ class Settings(BaseSettings):
             self.upstream_model_alias = (
                 "Qwen4-35B-A3B" if profile.preset_id == "qwen4-35b-a3b" else self.model_id
             )
-        if "enable_reasoning_controls" not in explicit:
+        if "enable_reasoning_controls" not in explicit or not profile.supports_reasoning:
             self.enable_reasoning_controls = profile.supports_reasoning
         if "default_reasoning_effort" not in explicit and profile.supports_reasoning:
             self.default_reasoning_effort = profile.default_reasoning_effort  # type: ignore[assignment]
@@ -147,6 +167,11 @@ class Settings(BaseSettings):
                 allow_measured_l4=self.enable_engram_offload
                 and self.hf_repo.strip().lower() == profile.hf_repo.lower(),
             )
+
+    @property
+    def given_model_settings(self) -> dict[str, Any]:
+        """The model settings that were given, before the preset supplied the others."""
+        return dict(self._given_model_settings)
 
     @property
     def model_profile(self) -> ModelProfile:

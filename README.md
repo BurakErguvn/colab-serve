@@ -156,6 +156,8 @@ uv run colab-serve service restart
 uv run colab-serve service uninstall
 ```
 
+`service install` also gives the service the model settings from the current environment, for example `COLAB_SERVE_PRESET`. It does not copy `COLAB_SERVE_HF_TOKEN`; put that in `.env`. If the service was already running, run `service restart` after installing it again.
+
 When the service stops, running responses get up to 30 seconds to finish, requests still waiting for a GPU get a `503`, and the Colab session is stopped. This takes at most about 40 seconds. If Colab does not answer in that time, the log names the session; `colab-serve stop --force-colab` stops it.
 
 If colab-serve crashes or the computer loses power, the Colab session may keep running. After the restart, colab-serve reconnects to it without requesting a second GPU, or stops it if it does not match the current settings. It only touches sessions that it recorded itself; notebooks and sessions you opened by hand are left alone. `colab-serve service restart` is a normal stop: the GPU is stopped too.
@@ -241,6 +243,8 @@ A request whose client disconnects, with or without `"stream": true`, stops coun
 ## Configuration
 
 Copy `.env.example` to `.env` or set `COLAB_SERVE_*` environment variables. See [`.env.example`](.env.example) for all options.
+
+For `serve` and `plan`, a flag wins over an environment variable, which wins over `.env`, which wins over the preset. `--preset` on the command line also replaces a model repo or name that is set in the environment or in `.env`.
 
 ---
 

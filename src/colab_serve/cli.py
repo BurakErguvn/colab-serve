@@ -25,7 +25,7 @@ from colab_serve.colab_driver import (
     ColabCLIBackend,
     ColabDriverError,
 )
-from colab_serve.config import Settings, clean_project_id
+from colab_serve.config import MODEL_FIELDS, Settings, clean_project_id
 from colab_serve.server import create_app
 from colab_serve.service import (
     install_service,
@@ -42,26 +42,35 @@ from colab_serve.tier_selector import (
 
 
 def _apply_model_args(args: argparse.Namespace, settings: Settings) -> None:
-    explicit: set[str] = set()
-    if getattr(args, "preset", None):
-        settings.preset = args.preset
-    if getattr(args, "hf_repo", None):
-        settings.hf_repo = args.hf_repo
-        explicit.add("hf_repo")
-    if getattr(args, "model_id", None):
-        settings.model_id = args.model_id
-        settings.upstream_model_alias = args.model_id
-        explicit.update({"model_id", "upstream_model_alias"})
-    if getattr(args, "quant", None):
-        settings.default_quant = args.quant
-        explicit.add("default_quant")
-    if getattr(args, "no_reasoning", False):
-        settings.enable_reasoning_controls = False
-        explicit.add("enable_reasoning_controls")
-    if getattr(args, "no_engram_offload", False):
-        settings.enable_engram_offload = False
-        explicit.add("enable_engram_offload")
-    settings.recompute_profile_and_tiers(explicit_fields=explicit)
+    """Add the flags to the model settings from the environment and `.env`; the flags win."""
+    # An empty value means that the setting is not given.
+    given = {name: value for name, value in settings.given_model_settings.items() if value != ""}
+    # `.env.example` used to contain these defaults, so in a copy of it they are not a choice.
+    for name in ("hf_repo", "model_id"):
+        if given.get(name, "").strip().lower() == Settings.model_fields[name].default.lower():
+            del given[name]
+
+    if args.preset:  # chooses the model, so the one from the environment does not apply
+        for name in ("hf_repo", "model_id", "upstream_model_alias"):
+            given.pop(name, None)
+        given["preset"] = args.preset
+    if args.hf_repo:
+        given["hf_repo"] = args.hf_repo
+    if args.model_id:
+        given["model_id"] = given["upstream_model_alias"] = args.model_id
+    elif "model_id" in given:
+        given.setdefault("upstream_model_alias", given["model_id"])
+    if args.quant:
+        given["default_quant"] = args.quant
+    if args.no_reasoning:
+        given["enable_reasoning_controls"] = False
+    if args.no_engram_offload:
+        given["enable_engram_offload"] = False
+
+    for name in MODEL_FIELDS:
+        default = Settings.model_fields[name].get_default(call_default_factory=True)
+        setattr(settings, name, given.get(name, default))
+    settings.recompute_profile_and_tiers(explicit_fields=set(given))
 
 
 def _cmd_presets() -> int:
@@ -340,17 +349,38 @@ def _service_project(env_file: Path | None) -> tuple[str | None, str | None]:
     return own, clean_project_id(given if given is not None else own or local)
 
 
+def _model_variables(source: EnvSettingsSource) -> dict[str, str]:
+    """Return the model settings of `source` as environment variables."""
+    variables: dict[str, str] = {}
+    for name in MODEL_FIELDS:
+        value = source.env_vars.get(f"colab_serve_{name}")
+        if value is None:
+            continue
+        if name == "gpu_tiers":  # a value in a systemd unit has to fit on one line
+            value = json.dumps(json.loads(value))
+        variables[f"COLAB_SERVE_{name.upper()}"] = value
+    return variables
+
+
 def _cmd_service(args: argparse.Namespace, settings: Settings) -> int:
     action = args.service_action
     if action == "install":
         serve_args = _collect_serve_args(args)
         env_file = Path(args.env_file) if args.env_file else None
         written, used = _service_project(env_file)
+        environment = {PROJECT_VARIABLE: written} if written else {}
+        overrides = _model_variables(EnvSettingsSource(Settings))
+        if env_file is not None:  # wins over the environment of this command, unlike `.env`
+            environment |= overrides
+            overrides = {}
+            if sys.platform == "darwin":  # launchd cannot read a file
+                environment |= _model_variables(DotEnvSettingsSource(Settings, env_file=env_file))
         path = install_service(
             serve_args,
             colab_binary=settings.colab_binary,
             env_file=env_file,
-            environment={PROJECT_VARIABLE: written} if written else None,
+            environment=environment,
+            overrides=overrides,
         )
         print(f"[OK] Installed and started background service: {path}")
         print("     Zero Colab credits are used while idle; GPUs only start on incoming requests.")
@@ -501,7 +531,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional .env file path for systemd EnvironmentFile (on macOS, only the Google Cloud "
-        "project is taken from it)",
+        "project and the model settings are taken from it)",
     )
 
     svc_sub.add_parser("uninstall", help="Stop, disable, and remove the background service")
