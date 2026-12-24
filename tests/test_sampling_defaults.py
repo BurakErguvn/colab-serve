@@ -13,6 +13,7 @@ SAMPLING_FIELDS = (
     "temperature",
     "top_p",
     "top_k",
+    "min_p",
     "presence_penalty",
     "dry_multiplier",
     "dry_base",
@@ -63,7 +64,7 @@ def test_qwen_thinks_without_a_penalty(effort):
 
 
 @pytest.mark.parametrize(
-    "model, effort", [(GLM, "high"), ({"preset": "gpt-oss-20b"}, "medium"), (CUSTOM, "high")]
+    "model, effort", [(GLM, "high"), ({"preset": "gemma-4-12b"}, "high"), (CUSTOM, "high")]
 )
 def test_other_models_get_no_sampling_fields(model, effort):
     assert sent(Settings(**model), effort) == {}

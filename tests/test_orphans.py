@@ -24,14 +24,14 @@ def _clean_environment(monkeypatch):
             monkeypatch.delenv(name)
 
 
-TIERS = make_settings(preset="devstral-small").gpu_tiers
+TIERS = make_settings(preset="qwen4-35b-a3b").gpu_tiers
 L4, A100 = TIERS["L4"], TIERS["A100"]
 started_or_not = pytest.mark.parametrize("started", [True, False])
 
 
 def make(**overrides: Any) -> tuple[OrphanBackend, ColabRuntimeManager]:
     backend = OrphanBackend()
-    settings = make_settings(preset="devstral-small", **overrides)
+    settings = make_settings(preset="qwen4-35b-a3b", **overrides)
     return backend, ColabRuntimeManager(settings, backend)
 
 
@@ -269,7 +269,7 @@ async def test_session_found_again_while_its_failed_stop_ends_stays_owned():
             await super().stop_session(session_name, tunnel)
 
     b = Backend()
-    m = ColabRuntimeManager(make_settings(preset="devstral-small"), b)
+    m = ColabRuntimeManager(make_settings(preset="qwen4-35b-a3b"), b)
     b.add("o1")
     b.hold("stop")
     m._begin_search()
@@ -446,7 +446,7 @@ async def test_request_after_a_shutdown_does_not_share_the_aborted_search():
                 raise
 
     b = SlowToAbort()
-    m = ColabRuntimeManager(make_settings(preset="devstral-small"), b)
+    m = ColabRuntimeManager(make_settings(preset="qwen4-35b-a3b"), b)
     b.add("o1", L4)
     b.hold("list")
     m.start_background_tasks()

@@ -21,11 +21,8 @@ CATALOG = {
     "gemma-4-26b-a4b": _TWO_LARGE,
     "gemma-4-31b": _TWO_LARGE,
     "gemma-4-12b": {"T4": (2, SLOT), "L4": (4, SLOT), **_TWO_LARGE},
-    "gpt-oss-20b": {"T4": (1, 57344), "L4": (4, SLOT), **_TWO_LARGE},
-    "devstral-small": {"L4": (2, SLOT), **_TWO_LARGE},
-    "devstral-2-123b": {"G4": (3, 73728)},
-    "gpt-oss-120b": {"G4": (8, SLOT)},
-    "llama-4-scout": {"G4": (8, SLOT)},
+    "nemotron-cascade-3-30b": {"L4": (4, SLOT), **_TWO_LARGE},
+    "muse-glimmer-1.5-30b": {"L4": (4, SLOT), **_TWO_LARGE},
 }
 
 

@@ -39,7 +39,7 @@ async def oenv():
 
 # --------------------------------------------------------------------------- AC-12
 
-@pytest.mark.parametrize("preset", ["qwen4-35b-a3b", "devstral-small"])
+@pytest.mark.parametrize("preset", ["qwen4-35b-a3b", "nemotron-cascade-3-30b"])
 async def test_ac12_load_does_not_change_the_gpu(env, preset):
     """Far more requests than slots are all leased at once on the same L4."""
     b, m = env.new(preset=preset)
@@ -104,7 +104,7 @@ async def test_ac14_requests_beyond_the_slots_reach_the_model_server():
 
 async def test_ac15_waiting_request_keeps_the_gpu_from_idling_out(env):
     """The idle time starts when the last request, running or waiting, has ended."""
-    b, m = env.new(preset="devstral-small", idle_timeout_seconds=0.3, orphan_check_seconds=0)
+    b, m = env.new(preset="qwen4-35b-a3b", idle_timeout_seconds=0.3, orphan_check_seconds=0)
     await start(m)
     first, second, waiting = [await lease(m) for _ in range(3)]
     await release(first, second)
@@ -136,7 +136,7 @@ def test_ac16_there_is_no_promoting_state():
 def test_ac16_removed_settings_are_ignored(monkeypatch, tmp_path, caplog, source):
     """Old settings that no longer exist, even with invalid values, have no effect."""
     monkeypatch.chdir(tmp_path)
-    values = {**REMOVED, "COLAB_SERVE_PRESET": "devstral-small"}
+    values = {**REMOVED, "COLAB_SERVE_PRESET": "glm-4.7-flash"}
     if source == "environment":
         for name, value in values.items():
             monkeypatch.setenv(name, value)
@@ -144,7 +144,7 @@ def test_ac16_removed_settings_are_ignored(monkeypatch, tmp_path, caplog, source
         (tmp_path / ".env").write_text("".join(f"{k}={v}\n" for k, v in values.items()))
 
     settings = Settings()
-    assert settings.preset == "devstral-small"  # the source was really read
+    assert settings.preset == "glm-4.7-flash"  # the source was really read
     assert_silent(caplog)
     for field in REMOVED_FIELDS:
         assert field not in Settings.model_fields

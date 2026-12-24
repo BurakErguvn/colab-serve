@@ -173,8 +173,8 @@ class Settings(BaseSettings):
             self.gpu_tiers = build_tiers_for_profile(
                 profile,
                 quant_override=self.default_quant,
-                # Measured with this file only, and with the Engram table in host RAM.
-                allow_measured_l4=self.enable_engram_offload
+                # Measured with the files of this repo only, and with the table, if any, in host RAM.
+                allow_measured_l4=(self.enable_engram_offload or not profile.offloadable_table_gb)
                 and self.hf_repo.strip().lower() == profile.hf_repo.lower(),
             )
 

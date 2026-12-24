@@ -148,7 +148,7 @@ async def test_cold_start_8_concurrent_requests_coalesce_to_l4():
 
 async def test_quota_fallback_chain_g4_to_a100_to_l4():
     backend = FakeRuntimeBackend(quota_fail_gpus={"G4", "A100"})
-    mgr = ColabRuntimeManager(_fast_settings(preset="devstral-small"), backend)
+    mgr = ColabRuntimeManager(_fast_settings(preset="qwen4-35b-a3b"), backend)
 
     status = await mgr.prewarm(agents=8)
     assert status["active_session"]["tier"] == "L4"
@@ -213,7 +213,7 @@ async def test_prewarm_waits_for_inflight_cold_start_without_duplicate_provision
 
     backend.create_session = slow_create  # type: ignore[method-assign]
     mgr = ColabRuntimeManager(
-        _fast_settings(preset="devstral-small", burst_coalesce_seconds=0.02), backend
+        _fast_settings(preset="qwen4-35b-a3b", burst_coalesce_seconds=0.02), backend
     )
 
     acquire_task = asyncio.create_task(mgr.acquire(estimated_ctx=16384))

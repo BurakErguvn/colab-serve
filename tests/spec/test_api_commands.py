@@ -51,7 +51,7 @@ def cli_rig(rig, monkeypatch, no_server):
     """`rig` configured through the environment, as the `colab-serve` command reads it."""
     monkeypatch.setenv("COLAB_SERVE_COLAB_BINARY", str(rig.colab))
     monkeypatch.setenv("COLAB_SERVE_STATE_DIR", rig.options["state_dir"])
-    monkeypatch.setenv("COLAB_SERVE_PRESET", "devstral-small")
+    monkeypatch.setenv("COLAB_SERVE_PRESET", "qwen4-35b-a3b")
     monkeypatch.setenv("COLAB_SERVE_SSH_IDENTITY_PATH", rig.options["ssh_identity_path"])
     return rig
 

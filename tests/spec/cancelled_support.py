@@ -152,7 +152,7 @@ async def serving(upstream, **overrides):
     listener = await asyncio.start_server(upstream.handle, "127.0.0.1", 0)
     b = UrlBackend()
     b.url = "http://127.0.0.1:%d" % listener.sockets[0].getsockname()[1]
-    app = create_app(settings=settings(**{"preset": "devstral-small", "orphan_check_seconds": 0,
+    app = create_app(settings=settings(**{"preset": "qwen4-35b-a3b", "orphan_check_seconds": 0,
                                           **overrides}), backend=b)
     _live.clear()
     try:

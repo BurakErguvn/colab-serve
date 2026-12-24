@@ -26,14 +26,14 @@ def test_build_service_path_includes_local_bin_and_system_dirs():
 
 
 def test_render_systemd_unit():
-    argv = build_serve_argv("/opt/venv/bin/python", ["--preset", "gpt-oss-20b", "--idle-timeout", "600"])
+    argv = build_serve_argv("/opt/venv/bin/python", ["--preset", "gemma-4-12b", "--idle-timeout", "600"])
     unit = render_systemd_unit(
         argv,
         working_dir=Path("/home/user/colab-serve"),
         env_path="/home/user/.local/bin:/usr/bin:/bin",
         env_file=Path("/home/user/colab-serve/.env"),
     )
-    assert "ExecStart=/opt/venv/bin/python -m colab_serve.cli serve --preset gpt-oss-20b --idle-timeout 600" in unit
+    assert "ExecStart=/opt/venv/bin/python -m colab_serve.cli serve --preset gemma-4-12b --idle-timeout 600" in unit
     assert 'Environment="PATH=/home/user/.local/bin:/usr/bin:/bin"' in unit
     assert "EnvironmentFile=-/home/user/colab-serve/.env" in unit
     assert "KillSignal=SIGTERM" in unit
@@ -61,11 +61,11 @@ def test_cli_service_subcommands_parse():
     parser = build_parser()
 
     inst = parser.parse_args(
-        ["service", "install", "--preset", "gpt-oss-20b", "--idle-timeout", "600", "--port", "8081"]
+        ["service", "install", "--preset", "gemma-4-12b", "--idle-timeout", "600", "--port", "8081"]
     )
     assert inst.command == "service"
     assert inst.service_action == "install"
-    assert inst.preset == "gpt-oss-20b"
+    assert inst.preset == "gemma-4-12b"
     assert inst.idle_timeout == 600.0
     assert inst.port == 8081
 

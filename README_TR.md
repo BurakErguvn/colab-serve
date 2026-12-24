@@ -39,9 +39,9 @@ Daha ayrıntılı diyagramlar (İngilizce): [docs/model](docs/model/README.md).
     | 1 | **L4 (24 GB)** | `UD-IQ4_XS` | `2 slot / 64K` |
     | 2 | **A100 (40/80 GB)** | `UD-Q4_K_M` | `6 slot / 64K` |
     | 3 | **G4 (96 GB RTX PRO 6000)** | `UD-Q4_K_M` | `8 slot / 64K` |
-  - **Slotlardan çok istek gelirse fazlası sırada bekler.** Çalışan GPU onları geliş sırasıyla yanıtlar; akışlı istemciler beklerken keepalive yorumu alır. Aynı anda daha çok agent için `gpt-oss-20b` L4'te 4 slot sunar.
+  - **Slotlardan çok istek gelirse fazlası sırada bekler.** Çalışan GPU onları geliş sırasıyla yanıtlar; akışlı istemciler beklerken keepalive yorumu alır. Aynı anda daha çok agent için `nemotron-cascade-3-30b` L4'te 4 slot sunar.
   - **Çalışan GPU, daha büyüğünü aramak için kapatılmaz.** Denemelerimizde Colab ikinci bir GPU vermedi; büyüğünün alınıp alınamayacağı bilinmeden çalışanı kapatmak gerekirdi. Daha büyük GPU'ya geçmek için `colab-serve stop` çalıştırın, sonra [`/admin/prewarm`](#yönetim-http-uçları) ile isteyin.
-  - **Context sınırı:** Her preset'te bir istek, prompt ve yanıt birlikte 64K token kullanabilir (`devstral-2-123b`: 72K; T4'te `gpt-oss-20b`: 56K). Daha uzun prompt `exceed_context_size_error` türünde bir `400` hatası alır, GPU çalışmaya devam eder.
+  - **Context sınırı:** Her preset'te bir istek, prompt ve yanıt birlikte 64K token kullanabilir. Daha uzun prompt `exceed_context_size_error` türünde bir `400` hatası alır, GPU çalışmaya devam eder.
   - **Soğuk başlangıçta burst toplama (`2.5 sn`):** Birlikte gelen istekler tek açılışı paylaşır; GPU'nun ne kadar context sunması gerektiğini aralarındaki en uzun prompt belirler.
   - **Otomatik fallback:** Colab bir GPU'yu vermezse önce daha ucuz uygun kartlar (en yakın düzeyden başlayarak), sonra daha pahalı olanlar denenir. Bekleyen en uzun prompt'a context'i yetmeyen kartlar en sona kalır. Verilmeyen kart bir süre atlanır.
 - **VPS / FRP / Caddy Yok:** Resmi `google-colab-cli`'nin `colab ssh --proxy-mode` özelliğini OpenSSH `ProxyCommand` olarak kullanır ve uzak `127.0.0.1:18080` portunu doğrudan yerel `127.0.0.1:18080` portuna tüneller.
@@ -109,20 +109,20 @@ Arka plan servisi (6. adım) zaten kuruluysa önce `uv run colab-serve service r
 uv run colab-serve serve
 ```
 
-**12 hazır açık kaynak model preset'inden herhangi birini seçme:**
+**9 hazır açık kaynak model preset'inden herhangi birini seçme:**
 
 ```bash
-# Tüm 12 hazır preset'i ve uyumlu Colab GPU katmanlarını listele
+# Tüm 9 hazır preset'i ve uyumlu Colab GPU katmanlarını listele
 uv run colab-serve presets
 
 # Kredi harcamadan önce otomatik GPU yönlendirme matrisini önizle
-uv run colab-serve plan --preset gpt-oss-20b
+uv run colab-serve plan --preset nemotron-cascade-3-30b
 uv run colab-serve plan --preset gemma-4-26b-a4b
 
 # Model-duyarlı otomatik GPU ölçekleme ile başlat
 uv run colab-serve serve --preset glm-4.7-flash
-uv run colab-serve serve --preset gpt-oss-20b
-uv run colab-serve serve --preset gpt-oss-120b
+uv run colab-serve serve --preset nemotron-cascade-3-30b
+uv run colab-serve serve --preset muse-glimmer-1.5-30b
 ```
 
 **Veya herhangi bir özel Hugging Face GGUF modeli (boyut ve quant'tan GPU katmanını otomatik çıkarır):**
@@ -171,19 +171,18 @@ colab-serve çökerse ya da elektrik kesilirse Colab oturumu açık kalabilir. Y
 | Preset | Mimari | 4-bit Boyut | Uyumlu Colab GPU'ları | Düşünme | Hugging Face Repo |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | `qwen4-35b-a3b` *(varsayılan)* | 35B MoE + 20B Engram (3.8B aktif) | ~18 GB (+12 GB) | `L4 → A100 → G4` | `off/low/high/xhigh` | `unsloth/Qwen4-35B-A3B-GGUF` |
+| `nemotron-cascade-3-30b` | 31.6B MoE (3B aktif) | ~22.8 GB (L4'te 16.7 GB) | `L4 → A100 → G4` | `off/high` | `mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-i1-GGUF` |
+| `muse-glimmer-1.5-30b` | 27.9B Dense | ~14.6 GB | `L4 → A100 → G4` | `low/medium/high/xhigh` | `meta-models/Muse-Glimmer-1.5-30B-GGUF` |
 | `qwen3.6-35b-a3b` | 35B MoE (3B aktif) | ~19 GB | `A100 → G4` | `off/low/high` | `unsloth/Qwen3.6-35B-A3B-GGUF` |
 | `qwen3-coder-30b` | 30.5B MoE (3.3B aktif) | ~17.5 GB | `A100 → G4` | kapalı | `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` |
 | `glm-4.7-flash` | 30B MoE (3B aktif) | ~17.5 GB | `A100 → G4` | `off/low/high` | `unsloth/GLM-4.7-Flash-GGUF` |
 | `gemma-4-26b-a4b` | 26B MoE (4B aktif) | ~16 GB | `A100 → G4` | `off/low/high` | `unsloth/gemma-4-26B-A4B-it-GGUF` |
 | `gemma-4-31b` | 31B Dense | ~18.5 GB | `A100 → G4` | `off/low/high` | `unsloth/gemma-4-31B-it-GGUF` |
 | `gemma-4-12b` | 12B Dense | ~7.5 GB | `T4 → L4 → A100 → G4` | `off/low/high` | `unsloth/gemma-4-12b-it-GGUF` |
-| `devstral-small` | 24B Dense (SWE) | ~14.5 GB | `L4 → A100 → G4` | kapalı | `unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF` |
-| `devstral-2-123b` | 123B Dense (SWE) | ~71 GB | `G4` | kapalı | `unsloth/Devstral-2-123B-Instruct-2512-GGUF` |
-| `gpt-oss-20b` | 21B MoE (3.6B aktif) | ~12 GB | `T4 → L4 → A100 → G4` | `low/medium/high` | `unsloth/gpt-oss-20b-GGUF` |
-| `gpt-oss-120b` | 117B MoE (5.1B aktif) | ~65 GB | `G4` | `low/medium/high` | `unsloth/gpt-oss-120b-GGUF` |
-| `llama-4-scout` | 109B MoE (17B aktif) | ~60 GB | `G4` | kapalı | `unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF` |
 
-T4'te de çalışan modeller önce L4 ister, T4'ü yalnızca L4 yoksa kullanır.
+`gemma-4-12b` T4'te de çalışır. Önce L4 ister, T4'ü yalnızca L4 yoksa kullanır.
+
+`nemotron-cascade-3-30b` modelinde düşünme yalnızca açılıp kapatılabilir: `off` dışındaki her düzey `high` sayılır. `muse-glimmer-1.5-30b` modelinde düşünme kapatılamaz: `off`, `low` sayılır.
 
 ---
 

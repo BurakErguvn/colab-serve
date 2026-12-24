@@ -65,7 +65,8 @@ def _normalize_effort_value(raw: Any, allowed: tuple[str, ...] = DEFAULT_EFFORT_
     if val in {"none", "off", "false", "0", "disabled"}:
         return "off" if "off" in allowed else allowed[0]
     if val in {"minimal", "low"}:
-        return "low" if "low" in allowed else allowed[0]
+        # Any level but "off" asks for thinking, also if the model has no "low".
+        return "low" if "low" in allowed else next(e for e in allowed if e != "off")
     if val == "medium":
         if "medium" in allowed:
             return "medium"
@@ -87,8 +88,8 @@ def resolve_reasoning_effort(payload: dict[str, Any], settings: Settings) -> str
 
     ctk = payload.get("chat_template_kwargs")
     if isinstance(ctk, dict):
-        if ctk.get("enable_thinking") is False and "off" in allowed:
-            return "off"
+        if ctk.get("enable_thinking") is False:
+            return "off" if "off" in allowed else allowed[0]
         nested_effort = _normalize_effort_value(ctk.get("reasoning_effort"), allowed)
         if nested_effort is not None:
             return nested_effort

@@ -195,13 +195,9 @@ async def test_blocked_disk_does_not_block_the_event_loop(fake, monkeypatch):
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"preset": "gpt-oss-20b"},
+        {"preset": "qwen4-35b-a3b"},
         {"default_quant": "Q8_0"},
-        {
-            "hf_repo": "a/b",
-            "model_id": "devstral-small",
-            "upstream_model_alias": "devstral-small",
-        },
+        {"hf_repo": "a/b"},
         {"remote_port": 19999},
     ],
 )
@@ -519,7 +515,7 @@ def start_service(fake):
     env = {
         "PATH": os.environ["PATH"],
         "HOME": str(fake.root),
-        "COLAB_SERVE_PRESET": "devstral-small",
+        "COLAB_SERVE_PRESET": "qwen4-35b-a3b",
         "COLAB_SERVE_COLAB_BINARY": str(fake.colab),
         "COLAB_SERVE_GOOGLE_CLOUD_PROJECT": PROJECT,
         "COLAB_SERVE_SSH_IDENTITY_PATH": str(fake.root / "no-key"),

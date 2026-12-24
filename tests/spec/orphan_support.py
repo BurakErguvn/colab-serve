@@ -60,10 +60,10 @@ class OrphanBackend(LedgerBackend):
 
 
 class OrphanEnv(Env):
-    """`Env` whose pairs use `OrphanBackend` and the `devstral-small` preset."""
+    """`Env` whose pairs use `OrphanBackend` and the `qwen4-35b-a3b` preset."""
 
     def new(self, **overrides):
-        overrides.setdefault("preset", "devstral-small")
+        overrides.setdefault("preset", "qwen4-35b-a3b")
         b = OrphanBackend()
         m = ColabRuntimeManager(settings(**overrides), b)
         self.pairs.append((b, m))
@@ -71,7 +71,7 @@ class OrphanEnv(Env):
 
 
 def tier(name: str):
-    return settings(preset="devstral-small").gpu_tiers[name]
+    return settings(preset="qwen4-35b-a3b").gpu_tiers[name]
 
 
 async def start(m: ColabRuntimeManager) -> None:

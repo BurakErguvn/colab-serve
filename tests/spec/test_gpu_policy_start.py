@@ -75,8 +75,8 @@ def test_ac7_tier_selection(tiers, requests, ctx, tier):
     ("qwen4-35b-a3b", 1, "L4"),
     ("qwen4-35b-a3b", 3, "L4"),
     ("qwen4-35b-a3b", 8, "L4"),
-    ("gpt-oss-20b", 1, "L4"),
-    ("gpt-oss-20b", 8, "L4"),
+    ("gemma-4-12b", 1, "L4"),
+    ("gemma-4-12b", 8, "L4"),
     ("glm-4.7-flash", 8, "A100"),
 ])
 async def test_ac8_number_of_requests_does_not_choose_the_gpu(env, preset, count, tier):
@@ -94,7 +94,7 @@ async def test_ac8_number_of_requests_does_not_choose_the_gpu(env, preset, count
 @pytest.mark.parametrize("preset, unavailable, tier, asked", [
     ("qwen4-35b-a3b", {"L4"}, "A100", ["l4", "a100"]),
     ("qwen4-35b-a3b", {"L4", "A100"}, "G4", ["l4", "a100", "g4"]),
-    ("gpt-oss-20b", {"L4"}, "T4", ["l4", "t4"]),
+    ("gemma-4-12b", {"L4"}, "T4", ["l4", "t4"]),
 ])
 async def test_ac9_fallback_when_l4_is_unavailable(env, preset, unavailable, tier, asked):
     """An unavailable L4 is followed by the fallback tiers in their order."""

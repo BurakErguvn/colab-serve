@@ -15,7 +15,7 @@ import pytest
 from colab_serve.config import GPUTierConfig, Settings
 from colab_serve.remote_bootstrap import adapt_params_for_vram, render_bootstrap_script
 from tests.spec.cancelled_support import Upstream, serving
-from tests.spec.gpu_policy_support import CATALOG, lease, release
+from tests.spec.gpu_policy_support import CATALOG, K, lease, release, table
 
 QWEN4 = "qwen4-35b-a3b"
 VRAM_MIB = {"T4": 15360, "L4": 23034, "A100": 40960, "G4": 97887}
@@ -75,15 +75,16 @@ async def listed_context_windows(app) -> list[int]:
     return [entry["context_window"] for entry in entries]
 
 
-@pytest.mark.parametrize("name, window, unavailable, gpu", [
-    (QWEN4, 65536, set(), "L4"),
-    ("gpt-oss-20b", 65536, set(), "L4"),
-    ("gpt-oss-20b", 65536, {"L4"}, "T4"),  # the T4 slot is smaller than the reported one
-    ("devstral-2-123b", 73728, set(), "G4"),
-], ids=["qwen4", "gpt-oss-20b", "gpt-oss-20b-on-t4", "devstral-2-123b"])
-async def test_ac2_model_list_reports_the_largest_slot(name, window, unavailable, gpu):
+@pytest.mark.parametrize("options, window, unavailable, gpu", [
+    ({"preset": QWEN4}, 65536, set(), "L4"),
+    ({"preset": "nemotron-cascade-3-30b"}, 65536, set(), "L4"),
+    # the T4 slot is smaller than the reported one
+    ({"gpu_tiers": table(T4=56 * K, L4=64 * K)}, 65536, {"L4"}, "T4"),
+    ({"gpu_tiers": table({"G4": 3}, G4=72 * K)}, 73728, set(), "G4"),
+], ids=["qwen4", "nemotron", "small-slot-on-t4", "large-slot-on-g4"])
+async def test_ac2_model_list_reports_the_largest_slot(options, window, unavailable, gpu):
     """Every listed model reports the largest configured slot, with and without a GPU."""
-    async with serving(Upstream(), preset=name) as (app, m, b):
+    async with serving(Upstream(), **options) as (app, m, b):
         closed = await listed_context_windows(app)
         assert set(closed) == {window}
         assert b.calls == []

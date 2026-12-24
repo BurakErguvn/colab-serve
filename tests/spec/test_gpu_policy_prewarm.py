@@ -26,8 +26,8 @@ async def oenv():
     await e.close()
 
 
-def devstral(env, **overrides):
-    return env.new(preset="devstral-small", orphan_check_seconds=0, **overrides)
+def qwen4(env, **overrides):
+    return env.new(preset="qwen4-35b-a3b", orphan_check_seconds=0, **overrides)
 
 
 async def prewarm(m, **kw):
@@ -41,7 +41,7 @@ async def prewarm(m, **kw):
                          ids=["many-agents", "long-context"])
 async def test_ac21_prewarm_keeps_the_running_gpu(env, agents, context, leased):
     """With a GPU running, a prewarm that would need a larger one returns it at once."""
-    b, m = devstral(env)
+    b, m = qwen4(env)
     held = await lease(m)
     if not leased:
         await release(held)
@@ -55,7 +55,7 @@ async def test_ac21_prewarm_keeps_the_running_gpu(env, agents, context, leased):
 
 async def test_ac21_prewarm_restarts_the_idle_time(env):
     """A prewarm of an idle GPU starts its idle time again."""
-    b, m = devstral(env, idle_timeout_seconds=0.6)
+    b, m = qwen4(env, idle_timeout_seconds=0.6)
     await idle_session(m)
     await start(m)
     await asyncio.sleep(0.4)
@@ -86,13 +86,16 @@ async def test_ac22_prewarm_without_a_gpu_uses_the_announced_agents(
     assert b.n("stop") == 0
 
 
+SHORT_T4 = dict(T4=56 * K, L4=64 * K, A100=64 * K)
+
+
 @pytest.mark.parametrize("options, tier, asked", [
     ({}, "A100", ["l4", "a100"]),
     ({"context": 32768}, "T4", ["l4", "t4"]),
 ], ids=["default-context", "short-context"])
 async def test_ac22_prewarm_context_orders_the_fallback(env, options, tier, asked):
     """A T4 whose slot is shorter than the announced context is tried after the others."""
-    b, m = env.new(preset="gpt-oss-20b")
+    b, m = env.new(gpu_tiers=table(**SHORT_T4))
     b.quota_fail = {"L4"}
     status = await prewarm(m, **options)
     assert status["active_session"]["tier"] == tier
@@ -102,7 +105,7 @@ async def test_ac22_prewarm_context_orders_the_fallback(env, options, tier, aske
 
 async def held_search(oenv):
     """A manager without an L4 whose search for earlier sessions is held."""
-    b, m = oenv.new(preset="gpt-oss-20b")
+    b, m = oenv.new(gpu_tiers=table(**SHORT_T4))
     b.quota_fail = {"L4"}
     b.hold("list")
     return b, m
@@ -150,7 +153,7 @@ async def test_ac22_longer_request_joining_a_prewarm_orders_the_fallback(oenv):
 
 async def test_ac23_prewarm_joins_a_start_under_way(env):
     """A prewarm during a start waits for that GPU and does not ask for a larger one."""
-    b, m = devstral(env)
+    b, m = qwen4(env)
     b.hold("create")
     request = env.spawn(m.acquire())
     await asyncio.wait_for(b.reached["create"].wait(), 1)
