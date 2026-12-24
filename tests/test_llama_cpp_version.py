@@ -300,6 +300,13 @@ def test_unreachable_api(web, load, version, error, expected):
     assert len(web.requested) == 1
 
 
+@pytest.mark.parametrize("address", [NEWEST, url("b11982", Q)])
+def test_error_without_a_text_is_named(web, load, address):
+    web.add("b11982", ("12.8", "13.4"))
+    web.pages[address] = TimeoutError()
+    assert "TimeoutError" in install_error(load())
+
+
 def test_result_names_the_installed_release(web, load, capsys):
     web.add("b13691")
     load()["main"]()

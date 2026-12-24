@@ -345,7 +345,8 @@ def fetch_releases() -> list:
             ) from exc
         # Another version would not help: the names of its files come from the same API.
         raise RuntimeError(
-            f"Could not get the llama.cpp releases from api.github.com: {exc}. Try again later."
+            "Could not get the llama.cpp releases from api.github.com: "
+            f"{str(exc) or repr(exc)}. Try again later."
         ) from exc
     return [found] if LLAMA_CPP_VERSION else found
 
@@ -414,7 +415,7 @@ def ensure_llama_server(cuda_major) -> Path:
             extract_file(name)
     except Exception as exc:
         raise RuntimeError(
-            f"Could not install llama.cpp {version}: {name}: {exc or repr(exc)}. {OTHER_VERSION}"
+            f"Could not install llama.cpp {version}: {name}: {str(exc) or repr(exc)}. {OTHER_VERSION}"
         ) from exc
 
     server_bin = find_llama_server(LLAMA_DIR)
