@@ -29,6 +29,9 @@ from colab_serve.session_records import _SessionRecords
 
 logger = logging.getLogger(__name__)
 
+# How long one attempt to open a tunnel waits until llama-server answers through it.
+TUNNEL_READY_TIMEOUT_SECONDS = 30.0
+
 # Service managers and Ctrl+C also signal our child processes. Ignored signals survive exec, so
 # the child outlives them and keeps its PID. `preexec_fn` has no such effect under uvloop.
 _IGNORE_STOP_SIGNALS = ("/bin/sh", "-c", 'trap "" TERM INT; exec "$@"', "sh")
@@ -80,6 +83,21 @@ async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
         except ProcessLookupError:
             pass
     await proc.wait()
+
+
+async def _error_output(proc: asyncio.subprocess.Process) -> str:
+    """Return the end of what an ended process wrote to stderr, for an error message."""
+    assert proc.stderr is not None
+    output = b""
+    try:
+        # A child of the process, like the ProxyCommand of ssh, can keep the pipe open.
+        async with asyncio.timeout(1.0):
+            while chunk := await proc.stderr.read(65536):
+                output += chunk
+    except TimeoutError:
+        pass
+    # Shortened last: a token that was cut in two would not be recognized.
+    return _redact(output.decode("utf-8", errors="replace")).strip()[-2000:] or "no output"
 
 
 class ColabDriverError(RuntimeError):
@@ -759,16 +777,11 @@ class ColabCLIBackend:
             process=proc,
         )
 
-        deadline = time.monotonic() + 30.0
+        timeout = TUNNEL_READY_TIMEOUT_SECONDS
+        deadline = time.monotonic() + timeout
         try:
             async with httpx.AsyncClient(timeout=2.0) as client:
-                while time.monotonic() < deadline:
-                    if proc.returncode is not None:
-                        stderr_b = await proc.stderr.read() if proc.stderr else b""
-                        raise ColabDriverError(
-                            f"SSH tunnel exited prematurely (code={proc.returncode}): "
-                            f"{_redact(stderr_b.decode('utf-8', errors='replace')).strip()}"
-                        )
+                while proc.returncode is None and time.monotonic() < deadline:
                     try:
                         resp = await client.get(f"{base_url}/health")
                         if resp.status_code == 200:
@@ -776,12 +789,17 @@ class ColabCLIBackend:
                     except httpx.HTTPError:
                         pass
                     await asyncio.sleep(0.5)
+            if proc.returncode is not None:
+                problem = f"SSH tunnel exited prematurely (code={proc.returncode})"
+            else:
+                problem = (
+                    f"SSH tunnel did not become ready on {base_url}/health within {timeout:g}s"
+                )
+                await handle.close()
+            raise ColabDriverError(f"{problem}: {await _error_output(proc)}")
         except BaseException:
             await _kill_and_reap(proc)
             raise
-
-        await handle.close()
-        raise ColabDriverError(f"SSH tunnel did not become ready on {base_url}/health within 30s.")
 
     async def stop_session(
         self,

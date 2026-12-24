@@ -815,6 +815,19 @@ async def test_service_without_a_project(fake, start):
     assert any("WARNING" in x and VARIABLE in x for x in service.log.read_text().splitlines())
 
 
+async def refuses_connections(port: int) -> None:
+    while True:
+        try:
+            _, writer = await asyncio.open_connection("127.0.0.1", port)
+        except ConnectionRefusedError:
+            return
+        except OSError:
+            pass
+        else:
+            writer.close()
+        await asyncio.sleep(0.01)
+
+
 @pytest.mark.parametrize("source", ["environment", "dotenv"])
 async def test_long_session(fake, start, source):
     fake.put("stream_stop")
@@ -827,7 +840,11 @@ async def test_long_session(fake, start, source):
         await service.ready(client)
         assert (await client.post("/admin/prewarm", json={})).status_code == 200
         fake.sessions_file.unlink()
+        status = (await client.get("/admin/status")).json()
+        port = httpx.URL(status["active_session"]["tunnel_url"]).port
         os.kill(fake.pids("tunnel")[-1], signal.SIGKILL)
+        # A request that still reaches the dying tunnel is lost, and must not be sent twice.
+        await asyncio.wait_for(refuses_connections(port), 10)
         response = await client.post("/v1/chat/completions", json={**CHAT, "stream": True})
         assert "[DONE]" in response.text
         texts = [(await client.get(path)).text for path in ("/health", "/admin/status")]

@@ -27,10 +27,13 @@ logger = logging.getLogger(__name__)
 
 TIER_RANK: dict[str, int] = {"T4": 0, "L4": 1, "A100": 2, "G4": 3}
 
-# How long to keep trying to reopen a dropped tunnel before its GPU is given up. The window runs
-# from the start of the first attempt to the latest start of another one.
+# How long to keep trying to open the tunnel to a GPU, new or dropped, before the GPU is given up.
+# The window runs from the start of the first attempt to the latest start of another one.
 TUNNEL_RETRY_WINDOW_SECONDS = 60.0
 TUNNEL_RETRY_DELAY_SECONDS = 5.0
+
+# How long a request that could not connect waits for the news that its tunnel has ended.
+TUNNEL_EXIT_WAIT_SECONDS = 2.0
 
 
 class RuntimeState(str, enum.Enum):
@@ -95,11 +98,13 @@ class ActiveLease:
     def __init__(self, manager: ColabRuntimeManager, session: ActiveSession) -> None:
         self._manager = manager
         self._session = session
+        self._tunnel = session.tunnel  # the session gets another one when this one drops
+        self._epoch = manager._shutdown_epoch
         self._released = False
 
     @property
     def base_url(self) -> str:
-        return self._session.tunnel.base_url
+        return self._tunnel.base_url
 
     @property
     def session_name(self) -> str:
@@ -108,6 +113,23 @@ class ActiveLease:
     @property
     def tier_name(self) -> str:
         return self._session.tier.name
+
+    async def tunnel_has_ended(self) -> bool:
+        """Whether the tunnel of this lease is dead, for a request that could not connect.
+
+        The port of a dying tunnel closes shortly before its process is reported as ended.
+        """
+        process = self._tunnel.process
+        if process is not None and process.returncode is None:
+            try:
+                await asyncio.wait_for(process.wait(), TUNNEL_EXIT_WAIT_SECONDS)
+            except TimeoutError:
+                pass
+        return not self._tunnel.is_alive
+
+    def raise_if_shut_down(self) -> None:
+        """Raise ColabDriverError if a shutdown has begun since this lease was acquired."""
+        self._manager._raise_if_shut_down(self._epoch)
 
     async def release(self) -> None:
         if not self._released:
@@ -576,6 +598,38 @@ class ColabRuntimeManager:
             assert waiter is not None
             await self._wait_for_gpu(waiter)
 
+    async def _open_tunnel(
+        self, session_name: str, epoch: int, *, since: float, force: bool
+    ) -> TunnelHandle:
+        """Open a tunnel, trying again until the retry window that began at `since` is over.
+
+        Raises the error of the last attempt, or ColabDriverError once a shutdown begins.
+        """
+        while True:
+            self._raise_if_shut_down(epoch)
+            try:
+                return await self._backend.open_tunnel(
+                    session_name,
+                    self._settings.local_tunnel_port,
+                    self._settings.remote_port,
+                    force=force,
+                )
+            except Exception as exc:
+                # Every error is retried: without a network, even the sign-in seems to be missing.
+                self._raise_if_shut_down(epoch)
+                next_attempt = time.monotonic() + TUNNEL_RETRY_DELAY_SECONDS
+                if next_attempt > since + TUNNEL_RETRY_WINDOW_SECONDS:
+                    logger.error("Could not open the SSH tunnel to %s: %s", session_name, exc)
+                    if isinstance(exc, ColabDriverError):
+                        raise
+                    raise ColabDriverError(f"Could not open the SSH tunnel: {exc!r}") from exc
+                logger.warning(
+                    "Could not open the SSH tunnel to %s, trying again: %s", session_name, exc
+                )
+            force = True  # the failed attempt may still occupy a connection of the VM
+            async with self._interrupted_by_shutdown(epoch):
+                await asyncio.sleep(TUNNEL_RETRY_DELAY_SECONDS)
+
     async def _reconnect_tunnel_locked(self, session: ActiveSession, epoch: int) -> bool:
         """Reopen a dropped tunnel. Returns False if the session is being stopped instead."""
         owned = self._owned[session.session_name]
@@ -588,27 +642,14 @@ class ColabRuntimeManager:
             "SSH tunnel for %s dropped; attempting reconnect...",
             session.session_name,
         )
-        while True:
-            try:
-                tunnel = await self._backend.open_tunnel(
-                    session.session_name,
-                    self._settings.local_tunnel_port,
-                    self._settings.remote_port,
-                    force=True,
-                )
-                break
-            except Exception as exc:
-                # Every error is retried: without a network, even the sign-in seems to be missing.
-                self._raise_if_shut_down(epoch)
-                next_attempt = time.monotonic() + TUNNEL_RETRY_DELAY_SECONDS
-                if next_attempt > lost_at + TUNNEL_RETRY_WINDOW_SECONDS:
-                    logger.error("Tunnel reconnect failed: %s", exc)
-                    self._stop_lost_session_locked()
-                    return False
-                logger.warning("Tunnel reconnect failed, trying again: %s", exc)
-            async with self._interrupted_by_shutdown(epoch):
-                await asyncio.sleep(TUNNEL_RETRY_DELAY_SECONDS)
+        try:
+            tunnel = await self._open_tunnel(
+                session.session_name, epoch, since=lost_at, force=True
+            )
+        except Exception:
             self._raise_if_shut_down(epoch)
+            self._stop_lost_session_locked()
+            return False
 
         owned.tunnel_lost_at = None
         if self._active is session:
@@ -751,6 +792,7 @@ class ColabRuntimeManager:
             usage_before = await self._backend.get_usage()
             if gen != self._generation:
                 raise self._shutdown_error()
+            epoch = self._shutdown_epoch
             owned = self._begin_create(session_name, tier)
             create_task = owned.create_task
             assert create_task is not None
@@ -765,10 +807,8 @@ class ColabRuntimeManager:
 
             try:
                 bootstrap = await self._backend.bootstrap_server(session_name, tier)
-                tunnel = await self._backend.open_tunnel(
-                    session_name,
-                    self._settings.local_tunnel_port,
-                    self._settings.remote_port,
+                tunnel = await self._open_tunnel(
+                    session_name, epoch, since=time.monotonic(), force=False
                 )
                 owned.session = ActiveSession(
                     session_name=session_name,
