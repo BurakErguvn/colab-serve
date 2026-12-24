@@ -12,6 +12,7 @@ stateDiagram-v2
     STARTING --> READY : model ready, tunnel open
     STARTING --> STOPPED : start failed or not needed any more
     READY --> STOPPING : idle timeout
+    READY --> STOPPING : dropped tunnel cannot be reopened
     STOPPING --> STOPPED : session stopped
     STOPPED --> STARTING : prewarm
     note right of STOPPING : shutdown() leads here from every state
@@ -35,4 +36,5 @@ stateDiagram-v2
 - **A failed start** makes the waiting requests fail. An unexpected error during a start ends the same way, in `STOPPED`.
 - **`shutdown()`** runs for `/admin/shutdown` and when the service exits. Waiting requests fail, every session is stopped, and the state becomes `STOPPED`. If the time budget runs out first, the state still becomes `STOPPED` and the log names the sessions that may still be running.
 - **`begin_drain()`** comes before `shutdown()` when the service exits. New requests are refused while running responses may finish. During this time the state is `READY` if a GPU is active, `STOPPING` if a session is still being created or stopped, and `STOPPED` otherwise.
-- **Reopening a dropped tunnel** happens within `READY` and is not a transition.
+- **Reopening a dropped tunnel** happens within `READY` and is not a transition. The next request notices the drop and tries for about 60 seconds, with 5 seconds between attempts; other requests wait for the result. If all attempts fail, the session is stopped, and waiting requests start a new GPU instead of failing. That GPU is not requested before the stop has finished, even if the request that noticed the drop has left.
+- **`READY` always has an active session,** and no other state has one.

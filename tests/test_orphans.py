@@ -284,7 +284,8 @@ async def test_session_found_again_while_its_failed_stop_ends_stays_owned():
     assert b.server == set()
 
 
-async def test_lost_session_that_would_not_stop_is_stopped_later():
+async def test_lost_session_that_would_not_stop_is_stopped_later(monkeypatch):
+    monkeypatch.setattr("colab_serve.scheduler.TUNNEL_RETRY_WINDOW_SECONDS", 0)
     b, m = make(orphan_check_seconds=0.03)
     lease = await within(1, m.acquire())
     name = lease.session_name

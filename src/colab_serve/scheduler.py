@@ -27,6 +27,11 @@ logger = logging.getLogger(__name__)
 
 TIER_RANK: dict[str, int] = {"T4": 0, "L4": 1, "A100": 2, "G4": 3}
 
+# How long to keep trying to reopen a dropped tunnel before its GPU is given up. The window runs
+# from the start of the first attempt to the latest start of another one.
+TUNNEL_RETRY_WINDOW_SECONDS = 60.0
+TUNNEL_RETRY_DELAY_SECONDS = 5.0
+
 
 class RuntimeState(str, enum.Enum):
     STOPPED = "stopped"
@@ -79,6 +84,7 @@ class _OwnedSession:
     stop_task: asyncio.Task[None] | None = None
     abandoned: bool = False  # stop it as soon as creation succeeds
     session: ActiveSession | None = None
+    tunnel_lost_at: float | None = None  # first attempt to reopen the tunnel, until one succeeds
     stop_reason: str | None = None
     stopped_at: float | None = None
 
@@ -275,10 +281,7 @@ class ColabRuntimeManager:
         while True:
             # Never next to an active session: a search can make the CLI forget its name, and
             # then the tunnel command would open a new VM under that name.
-            idle = self._active is None and self._state in {
-                RuntimeState.STOPPED,
-                RuntimeState.READY,  # without a session: its tunnel was lost
-            }
+            idle = self._state == RuntimeState.STOPPED
             creating = any(owned.create_task is not None for owned in self._owned.values())
             if idle and not creating and not self._closed and not self._shutdown_runs:
                 await asyncio.wait([self._begin_search()])
@@ -574,24 +577,40 @@ class ColabRuntimeManager:
             await self._wait_for_gpu(waiter)
 
     async def _reconnect_tunnel_locked(self, session: ActiveSession, epoch: int) -> bool:
-        """Reopen a dropped tunnel. Returns False if the session had to be stopped instead."""
+        """Reopen a dropped tunnel. Returns False if the session is being stopped instead."""
+        owned = self._owned[session.session_name]
+        lost_at = owned.tunnel_lost_at
+        # The window belongs to the drop, not to the request: clients that time out early must
+        # not restart it again and again.
+        if lost_at is None or time.monotonic() - lost_at >= TUNNEL_RETRY_WINDOW_SECONDS:
+            lost_at = owned.tunnel_lost_at = time.monotonic()
         logger.warning(
             "SSH tunnel for %s dropped; attempting reconnect...",
             session.session_name,
         )
-        try:
-            tunnel = await self._backend.open_tunnel(
-                session.session_name,
-                self._settings.local_tunnel_port,
-                self._settings.remote_port,
-                force=True,
-            )
-        except Exception as exc:
-            logger.error("Tunnel reconnect failed: %s", exc)
+        while True:
+            try:
+                tunnel = await self._backend.open_tunnel(
+                    session.session_name,
+                    self._settings.local_tunnel_port,
+                    self._settings.remote_port,
+                    force=True,
+                )
+                break
+            except Exception as exc:
+                # Every error is retried: without a network, even the sign-in seems to be missing.
+                self._raise_if_shut_down(epoch)
+                next_attempt = time.monotonic() + TUNNEL_RETRY_DELAY_SECONDS
+                if next_attempt > lost_at + TUNNEL_RETRY_WINDOW_SECONDS:
+                    logger.error("Tunnel reconnect failed: %s", exc)
+                    self._stop_lost_session_locked()
+                    return False
+                logger.warning("Tunnel reconnect failed, trying again: %s", exc)
             async with self._interrupted_by_shutdown(epoch):
-                await self._stop_active_locked(reason="tunnel_lost")
-            return False
+                await asyncio.sleep(TUNNEL_RETRY_DELAY_SECONDS)
+            self._raise_if_shut_down(epoch)
 
+        owned.tunnel_lost_at = None
         if self._active is session:
             session.tunnel = tunnel
         else:
@@ -602,6 +621,22 @@ class ColabRuntimeManager:
                 logger.warning("Failed to close tunnel of %s: %s", session.session_name, exc)
         self._raise_if_shut_down(epoch)
         return True
+
+    def _stop_lost_session_locked(self) -> None:
+        """Stop the active session in a task of its own, because every request may leave."""
+        self._state = RuntimeState.STOPPING
+        owned = self._detach_active("tunnel_lost")
+        assert owned is not None
+        gen = self._generation
+
+        async def _finish() -> None:
+            await self._finish_stop(owned)
+            async with self._lock:
+                if gen == self._generation:
+                    self._state = RuntimeState.STOPPED
+                    self._wake_all_waiters_locked(error=None)
+
+        self._transition_task = self._spawn(_finish(), name="colab-serve-stop-lost")
 
     async def _release_lease(self) -> None:
         async with self._lock:
@@ -768,8 +803,11 @@ class ColabRuntimeManager:
 
     async def _stop_active_locked(self, reason: str) -> None:
         owned = self._detach_active(reason)
-        if owned is None:
-            return
+        if owned is not None:
+            await self._finish_stop(owned)
+
+    async def _finish_stop(self, owned: _OwnedSession) -> None:
+        """Wait until a detached session has stopped, and record it."""
         # Not awaited directly: cancelling the caller must not interrupt the stop.
         await asyncio.wait([self._begin_stop(owned)])
         usage_after: UsageSnapshot | None = None
