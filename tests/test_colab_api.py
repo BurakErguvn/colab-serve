@@ -602,6 +602,24 @@ def test_force_stop(commands, monkeypatch, capfd, case):
         assert commands.records == []
 
 
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("PRESET", "no-such-preset"),
+        ("HF_REPO", "bartowski/Llama-3.1-405B-Instruct-GGUF"),
+        ("GPU_TIERS", "{broken"),
+    ],
+)
+def test_wrong_model_settings_do_not_keep_a_gpu_running(commands, monkeypatch, capfd, name, value):
+    commands.run_owner("dead1")
+    monkeypatch.delenv("COLAB_SERVE_PRESET")
+    monkeypatch.setenv(f"COLAB_SERVE_{name}", value)
+    assert cli.main(["check"]) == 0
+    assert "[OK] Colab API works" in capfd.readouterr().out
+    assert cli.main(["stop", "--force-colab"]) == 0
+    assert commands.leaked == [] and commands.records == []
+
+
 @pytest.mark.parametrize("problem", ["error", "budget"])
 async def test_scheduler_names_the_command_that_stops_the_vm(caplog, problem):
     backend = LedgerBackend()

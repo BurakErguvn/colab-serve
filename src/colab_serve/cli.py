@@ -14,6 +14,7 @@ from typing import Any, Callable, Sequence
 
 import httpx
 import uvicorn
+from pydantic import create_model
 from pydantic_settings import DotEnvSettingsSource, EnvSettingsSource
 from uvicorn.config import STARTUP_FAILURE
 
@@ -48,12 +49,24 @@ class _CommandSettings(Settings):
         pass
 
 
+# For the commands that do not use the model. They take any value for its settings, so that a wrong
+# one does not keep `stop` from stopping a GPU.
+_SettingsWithoutModel = create_model(
+    "_SettingsWithoutModel",
+    __base__=_CommandSettings,
+    **{name: (Any, None) for name in MODEL_FIELDS},
+)
+
+
 def _load_settings(args: argparse.Namespace) -> Settings:
     """Load the settings of a command. A flag wins over the environment, and that over `.env`."""
-    flags = vars(args)
+    if args.command not in ("serve", "plan") and getattr(args, "service_action", None) != "install":
+        return _SettingsWithoutModel()
+
+    env_file = getattr(args, "env_file", None)
     from_file: dict[str, Any] = {}
-    if flags.get("env_file"):  # given to `service install`, where it wins over the environment
-        from_file = DotEnvSettingsSource(Settings, env_file=flags["env_file"])()
+    if env_file:  # given to `service install`, where it wins over the environment
+        from_file = DotEnvSettingsSource(Settings, env_file=env_file)()
     settings = _CommandSettings(**{k: v for k, v in from_file.items() if k in MODEL_FIELDS})
 
     # An empty value means that the setting is not given.
@@ -67,21 +80,21 @@ def _load_settings(args: argparse.Namespace) -> Settings:
         if given.get(name, "").strip().lower() == Settings.model_fields[name].default.lower():
             del given[name]
 
-    if flags.get("preset"):  # chooses the model, so the one from the environment does not apply
+    if args.preset:  # chooses the model, so the one from the environment does not apply
         for name in ("hf_repo", "model_id", "upstream_model_alias"):
             given.pop(name, None)
-        given["preset"] = flags["preset"]
-    if flags.get("hf_repo"):
-        given["hf_repo"] = flags["hf_repo"]
-    if flags.get("model_id"):
-        given["model_id"] = given["upstream_model_alias"] = flags["model_id"]
+        given["preset"] = args.preset
+    if args.hf_repo:
+        given["hf_repo"] = args.hf_repo
+    if args.model_id:
+        given["model_id"] = given["upstream_model_alias"] = args.model_id
     elif "model_id" in given:
         given.setdefault("upstream_model_alias", given["model_id"])
-    if flags.get("quant"):
-        given["default_quant"] = flags["quant"]
-    if flags.get("no_reasoning"):
+    if args.quant:
+        given["default_quant"] = args.quant
+    if args.no_reasoning:
         given["enable_reasoning_controls"] = False
-    if flags.get("no_engram_offload"):
+    if args.no_engram_offload:
         given["enable_engram_offload"] = False
 
     for name in MODEL_FIELDS:

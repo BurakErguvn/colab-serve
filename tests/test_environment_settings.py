@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 from dotenv import dotenv_values
 
@@ -325,6 +326,42 @@ def test_model_that_fits_nowhere_is_reported(give, capsys, monkeypatch, source, 
         Settings()
 
 
+WRONG_SETTINGS = [
+    {"HF_REPO": TOO_LARGE},
+    {"PRESET": "no-such-preset"},
+    {"GPU_TIERS": "{broken"},
+    {"GPU_TIERS": '{"A100": {}}'},
+    {"ENABLE_ENGRAM_OFFLOAD": "maybe"},
+]
+
+
+@SOURCES
+@pytest.mark.parametrize("values", WRONG_SETTINGS)
+def test_commands_without_a_model_ignore_its_settings(give, monkeypatch, capsys, source, values):
+    def answer(url, **_):
+        return httpx.Response(200, json={}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", answer)
+    monkeypatch.setattr(httpx, "post", answer)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **_: subprocess.CompletedProcess(cmd, 0))
+    give(source, values)
+    for command in (
+        ["stop"],
+        ["status"],
+        ["presets"],
+        ["service", "uninstall"],
+        ["service", "restart"],
+        ["service", "status"],
+        ["service", "logs"],
+    ):
+        assert cli.main(command) == 0, command
+        assert capsys.readouterr().err == "", command
+    for command in (["serve"], ["plan"], ["service", "install"]):
+        assert cli.main(command) == 1, command
+        assert "colab-serve: error:" in capsys.readouterr().err, command
+
+
 # --- Values that are not a choice -----------------------------------------------------------
 
 
@@ -473,6 +510,8 @@ class InstalledService:
             while "=" in words[0]:
                 name, value = words.pop(0).split("=", 1)
                 environment[name] = value
+            if words[:3] == ["/bin/sh", "-c", 'exec "$0" "$@"']:
+                del words[:3]
         return environment, words
 
     def settings(self) -> Settings:
@@ -616,7 +655,7 @@ def test_line_breaks_stay_inside_the_value(install, in_flag, monkeypatch):
 
 
 @pytest.mark.parametrize("model", ["", "my-model"])
-@pytest.mark.parametrize("folder", ["a$b", "a${HOME}b", "a%hb", "a\\eb", "it's", 'a"b', "a b"])
+@pytest.mark.parametrize("folder", ["a$b", "a${HOME}b", "a%hb", "a\\eb", "it's", 'a"b', "a b", "a=b"])
 def test_path_of_python_arrives_unchanged(install, monkeypatch, folder, model):
     if model:
         monkeypatch.setenv("COLAB_SERVE_MODEL_ID", model)
@@ -627,6 +666,21 @@ def test_path_of_python_arrives_unchanged(install, monkeypatch, folder, model):
     program = re.search(r"^ExecStart=(.*)$", service.definition, re.MULTILINE)[1]
     if set(folder) & set("\\'\""):
         assert program.startswith("/usr/bin/env ")
+
+
+def test_equals_sign_in_the_path_of_python(install, monkeypatch, tmp_path):
+    """`env` takes a path with `=` for a variable, so the command line has to really run."""
+    python = tmp_path / "a=b$c" / "python"
+    python.parent.mkdir()
+    python.write_text('#!/bin/sh\necho "$0" "$COLAB_SERVE_MODEL_ID" "$@"\n')
+    python.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(python))
+    monkeypatch.setenv("COLAB_SERVE_MODEL_ID", ODD_NAME)
+    run = subprocess.run
+    definition = install("linux", *PRESET_GLM).definition
+    command = re.search(r"^ExecStart=(.*)$", definition, re.MULTILINE)[1]
+    output = run(systemd_words(command, "%$"), capture_output=True, text=True, check=True).stdout
+    assert output == f"{python} {ODD_NAME} -m colab_serve.cli serve {' '.join(PRESET_GLM)}\n"
 
 
 def test_definition_without_model_settings_stays_the_same(install, monkeypatch):

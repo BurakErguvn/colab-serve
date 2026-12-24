@@ -76,14 +76,17 @@ def _exec_start(argv: list[str], overrides: dict[str, str]) -> str:
     def has_any(text: str, chars: str) -> bool:
         return any(char in text for char in chars)
 
+    # systemd refuses some characters in the path of the program, but not in its arguments.
+    use_env = bool(overrides) or has_any(argv[0], "\\%$\n\r'\"")
+    if use_env and "=" in argv[0]:  # `env` would take the path for a variable
+        argv = ["/bin/sh", "-c", 'exec "$0" "$@"', *argv]
     words = [_systemd_quote(f"{k}={v}").replace("$", "$$") for k, v in overrides.items()]
     for word in argv:
         if has_any(word, "\\%$\n\r"):  # special to systemd in any quotes
             words.append(_systemd_quote(word).replace("$", "$$"))
         else:
             words.append(shlex.quote(word))
-    # systemd refuses some characters in the path of the program, but not in its arguments.
-    if overrides or has_any(argv[0], "\\%$\n\r'\""):
+    if use_env:
         words.insert(0, "/usr/bin/env")
     return " ".join(words)
 
