@@ -92,7 +92,7 @@ async def test_single_tier_model_short_circuits_coalesce_immediately():
 
 
 def test_gpt_oss_reasoning_efforts_support_medium():
-    settings = Settings(preset="gpt-oss-20b")
+    settings = Settings(preset="gpt-oss-20b", enable_anti_loop=True)
     models = build_public_models(settings)
     ids = [m["id"] for m in models]
     assert "gpt-oss-20b" in ids

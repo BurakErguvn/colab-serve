@@ -68,7 +68,7 @@ def test_model_alias_sets_effort_unless_explicitly_overridden():
 
 
 def test_caller_sampling_overrides_are_preserved():
-    settings = Settings()
+    settings = Settings(enable_anti_loop=True)
     payload = {
         "model": settings.model_id,
         "reasoning_effort": "high",

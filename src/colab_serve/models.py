@@ -209,14 +209,7 @@ def normalize_chat_payload(
         if thinking_enabled:
             defaults = dict(profile.sampling_thinking)
             if settings.enable_anti_loop:
-                for k, v in THINKING_ANTI_LOOP_SAMPLING.items():
-                    defaults.setdefault(k, v)
-            else:
-                for k in THINKING_ANTI_LOOP_SAMPLING:
-                    if k.startswith("dry_"):
-                        defaults.pop(k, None)
-                    elif k == "presence_penalty" and defaults.get(k) == THINKING_ANTI_LOOP_SAMPLING[k]:
-                        defaults[k] = 0.0
+                defaults.update(THINKING_ANTI_LOOP_SAMPLING)
         else:
             defaults = dict(profile.sampling_non_thinking)
 

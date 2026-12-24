@@ -75,6 +75,7 @@ ORDERED_GPU_SPECS: tuple[GPUHardwareSpec, ...] = tuple(
     sorted(COLAB_GPU_SPECS.values(), key=lambda g: g.rank)
 )
 
+# Against endless thinking loops. Off by default, because it damages generated code.
 THINKING_ANTI_LOOP_SAMPLING: dict[str, Any] = {
     "presence_penalty": 0.2,
     "dry_multiplier": 0.8,
@@ -87,7 +88,7 @@ QWEN4_THINKING_SAMPLING: dict[str, Any] = {
     "temperature": 1.0,
     "top_p": 0.95,
     "top_k": 20,
-    **THINKING_ANTI_LOOP_SAMPLING,
+    "presence_penalty": 0.0,
 }
 
 QWEN4_NON_THINKING_SAMPLING: dict[str, Any] = {
