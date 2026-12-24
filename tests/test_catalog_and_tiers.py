@@ -15,8 +15,8 @@ from colab_serve.tier_selector import build_tiers_for_profile, select_tier_for_d
 from tests.test_scheduler import FakeRuntimeBackend
 
 
-def test_all_12_presets_build_valid_tiers():
-    assert len(MODEL_PRESETS) == 12
+def test_all_presets_build_valid_tiers():
+    assert len(MODEL_PRESETS) == 9
     for preset_id, profile in MODEL_PRESETS.items():
         tiers = build_tiers_for_profile(profile)
         assert len(tiers) >= 1, f"Preset {preset_id} has no eligible tiers"
@@ -61,8 +61,11 @@ def test_borderline_l4_models_route_to_a100_first():
 
 
 def test_compact_models_use_t4_and_scale_up():
-    for preset_id in ("gpt-oss-20b", "gemma-4-12b"):
-        settings = Settings(preset=preset_id)
+    for model in (
+        {"preset": "gemma-4-12b"},
+        {"hf_repo": "unsloth/gpt-oss-20b-GGUF", "model_id": "gpt-oss-20b"},
+    ):
+        settings = Settings(**model)
         tiers = settings.gpu_tiers
         assert list(tiers.keys()) == ["T4", "L4", "A100", "G4"]
         assert select_tier_for_demand(tiers, 1, 32768) == "L4"
@@ -71,14 +74,22 @@ def test_compact_models_use_t4_and_scale_up():
 
 
 def test_large_models_restrict_to_g4_and_skip_coalesce_delay():
-    for preset_id in ("gpt-oss-120b", "llama-4-scout", "devstral-2-123b"):
-        settings = Settings(preset=preset_id, burst_coalesce_seconds=5.0)
+    for repo, model_id in (
+        ("unsloth/gpt-oss-120b-GGUF", "gpt-oss-120b"),
+        ("unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF", "llama-4-scout"),
+        ("unsloth/Devstral-2-123B-Instruct-2512-GGUF", "devstral-2-123b"),
+    ):
+        settings = Settings(hf_repo=repo, model_id=model_id, burst_coalesce_seconds=5.0)
         assert list(settings.gpu_tiers.keys()) == ["G4"]
         assert settings.gpu_tiers["G4"].fallback_tiers == []
 
 
 async def test_single_tier_model_short_circuits_coalesce_immediately():
-    settings = Settings(preset="gpt-oss-120b", burst_coalesce_seconds=5.0)
+    settings = Settings(
+        hf_repo="unsloth/gpt-oss-120b-GGUF",
+        model_id="gpt-oss-120b",
+        burst_coalesce_seconds=5.0,
+    )
     backend = FakeRuntimeBackend()
     mgr = ColabRuntimeManager(settings, backend)
 
@@ -91,16 +102,16 @@ async def test_single_tier_model_short_circuits_coalesce_immediately():
     await mgr.shutdown()
 
 
-def test_gpt_oss_reasoning_efforts_support_medium():
-    settings = Settings(preset="gpt-oss-20b", enable_anti_loop=True)
+def test_muse_reasoning_efforts_support_medium():
+    settings = Settings(preset="muse-glimmer-1.5-30b", enable_anti_loop=True)
     models = build_public_models(settings)
     ids = [m["id"] for m in models]
-    assert "gpt-oss-20b" in ids
-    assert "gpt-oss-20b:medium" in ids
-    assert "gpt-oss-20b:xhigh" not in ids
+    assert "muse-glimmer-1.5-30b" in ids
+    assert "muse-glimmer-1.5-30b:medium" in ids
+    assert "muse-glimmer-1.5-30b:off" not in ids
 
     upstream, _, effort = normalize_chat_payload(
-        {"model": "gpt-oss-20b", "reasoning_effort": "medium", "messages": [{"role": "user", "content": "hi"}]},
+        {"model": "muse-glimmer-1.5-30b", "reasoning_effort": "medium", "messages": [{"role": "user", "content": "hi"}]},
         settings,
     )
     assert effort == "medium"
@@ -109,9 +120,9 @@ def test_gpt_oss_reasoning_efforts_support_medium():
     assert upstream["dry_multiplier"] == 0.8
     assert upstream["presence_penalty"] == 0.2
 
-    settings_no_antiloop = Settings(preset="gpt-oss-20b", enable_anti_loop=False)
+    settings_no_antiloop = Settings(preset="muse-glimmer-1.5-30b", enable_anti_loop=False)
     upstream_plain, _, _ = normalize_chat_payload(
-        {"model": "gpt-oss-20b", "reasoning_effort": "medium", "messages": [{"role": "user", "content": "hi"}]},
+        {"model": "muse-glimmer-1.5-30b", "reasoning_effort": "medium", "messages": [{"role": "user", "content": "hi"}]},
         settings_no_antiloop,
     )
     assert "dry_multiplier" not in upstream_plain
@@ -157,10 +168,10 @@ def test_cli_presets_and_plan_commands(capsys):
     assert cli_main(["presets"]) == 0
     out_presets = capsys.readouterr().out
     assert "qwen4-35b-a3b" in out_presets
-    assert "gpt-oss-20b" in out_presets
-    assert "devstral-2-123b" in out_presets
+    assert "nemotron-cascade-3-30b" in out_presets
+    assert "muse-glimmer-1.5-30b" in out_presets
 
-    assert cli_main(["plan", "--preset", "gpt-oss-20b"]) == 0
+    assert cli_main(["plan", "--preset", "gemma-4-12b"]) == 0
     out_plan = capsys.readouterr().out
     assert "T4" in out_plan and "G4" in out_plan
     assert "Automatic Routing Matrix" in out_plan

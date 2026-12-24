@@ -5,7 +5,8 @@ Results of the models that we have run live on Colab GPUs. Every number was meas
 | Model | GPU | Quant | Speed, 1 request | HumanEval+ | Cost |
 |---|---|---|---|---|---|
 | [Qwen4-35B-A3B](#qwen4-35b-a3b) | L4 | `UD-IQ4_XS` | 42 tok/s | 91% (thinking `high`) | about 2.7 CU/hour |
-| [gpt-oss-20b](#gpt-oss-20b) | L4 | `Q4_K_M` | not measured | not measured | not measured |
+| [Nemotron Cascade 3 30B](#nemotron-cascade-3-30b) | L4 | `IQ4_XS` | 84 tok/s | not measured | not measured |
+| [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | L4 | `INT4-Q4_K` | 16 tok/s | not measured | not measured |
 
 ## Qwen4-35B-A3B
 
@@ -65,12 +66,41 @@ Two prompts of about 64K tokens at the same time, with the default settings (2 s
 - From the request to a ready model: 2.5-4.5 minutes in eight starts (2026-12-11 to 2026-12-24). About 90 s of that is the model download.
 - Colab reported a rate of 2.73 compute units (CU) per hour. A 75-minute session used 3.3 CU, which fits. `colab-serve plan` still shows an estimate of 1.8.
 
-## gpt-oss-20b
+## Nemotron Cascade 3 30B
 
-Run on 2026-12-23 with the L4 settings of the preset: `Q4_K_M`, 4 slots of 64K context, thinking `medium`, llama.cpp b13649. L4 is also the first GPU that colab-serve requests for this model. T4, which it uses if no L4 is available, has not been tested.
+Measured on 2026-12-24. L4 (23,034 MiB VRAM), llama.cpp b13688, `q8_0` KV cache, [mradermacher's i1 files](https://huggingface.co/mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-i1-GGUF). Short prompts, 600 generated tokens per request, thinking on, sampling as the authors recommend, no repetition penalty.
 
-- It was ready 109 s after the request, 44 s of which was the model download.
-- It answered requests, and colab-serve reconnected to it after the service was killed. Speed and answer quality have not been measured.
+| Quant | Slots x context | VRAM used | 1 request | 2 requests, total | 4 requests, total |
+|---|---|---|---|---|---|
+| `IQ4_XS` | 4 x 64K | 18,540 MiB | 84 tok/s | 104 tok/s | 125 tok/s (about 32 per request) |
+| `Q4_K_S` | 2 x 64K | 21,668 MiB | 75 tok/s | 94 tok/s | not measured |
+
+- The preset uses `IQ4_XS` on L4, because it is faster and has more slots. `--quant Q4_K_S` selects the other row. Whether its answers are better has not been measured.
+- With a prompt of 14-16K tokens, the first token arrived after 5.9 s (`IQ4_XS`) and 7.2 s (`Q4_K_S`).
+- Two prompts of about 60K tokens at the same time ran without an error on `IQ4_XS`. The first token arrived after 29 s and 55 s. Whether the answers were correct was not recorded.
+- One simple tool call worked.
+
+[Limits of these measurements](#limits-of-the-nemotron-and-muse-measurements)
+
+## Muse Glimmer 1.5 30B
+
+Measured in the same session, with the same settings and [Meta's `INT4-Q4_K` file](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF).
+
+| Setup | Slots x context | VRAM used | 1 request | 2 requests, total | 4 requests, total |
+|---|---|---|---|---|---|
+| Model only | 4 x 64K | 16,830 MiB | 16 tok/s | 29 tok/s | 54 tok/s (about 14 per request) |
+| With the DFlash-2 draft model | 2 x 64K | 18,124 MiB | 27-38 tok/s | 42 tok/s | not measured |
+
+- The preset uses the first row. colab-serve does not support draft models yet.
+- With a prompt of 14-16K tokens, the first token arrived after 18 s.
+- Two prompts of about 60K tokens at the same time ran without an error, without the draft model. The first token arrived after 97 s and 172 s. Whether the answers were correct was not recorded.
+- One simple tool call worked. There is an open llama.cpp issue about broken tool calls of this model in long sessions: [ggml-org/llama.cpp#35250](https://github.com/ggml-org/llama.cpp/issues/35250).
+
+### Limits of the Nemotron and Muse measurements
+
+- The requests went directly to `llama-server`. Starting these models through colab-serve has not been tested yet.
+- Answer quality has not been measured, and neither has A100 or G4.
+- For Muse, the thinking levels `medium` and `high` (the default of the preset) have not been tested live.
 
 ## Adding a result
 

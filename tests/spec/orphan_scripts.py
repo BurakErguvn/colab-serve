@@ -53,7 +53,7 @@ def render_colab(workdir: Path) -> Path:
 def driver_options(workdir: Path, tmp_path: Path) -> dict:
     """Settings for a CLI backend that only touches the test's own folders."""
     return dict(
-        preset="devstral-small",
+        preset="gemma-4-12b",
         colab_binary=str(workdir / "colab"),
         ssh_identity_path=str(tmp_path / "missing-identity"),
         state_dir=str(tmp_path / "state"),

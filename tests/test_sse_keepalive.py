@@ -229,7 +229,7 @@ async def running(
     steps: Any = (), *, warm: bool = True, url: str | None = None, **settings: Any
 ) -> AsyncIterator[Env]:
     values: dict[str, Any] = dict(
-        preset="devstral-small", orphan_check_seconds=0, sse_keepalive_seconds=0.1
+        preset="qwen4-35b-a3b", orphan_check_seconds=0, sse_keepalive_seconds=0.1
     )
     upstream = Upstream(steps)
     server = await asyncio.start_server(upstream.handle, "127.0.0.1", 0)

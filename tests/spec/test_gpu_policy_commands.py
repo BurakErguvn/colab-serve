@@ -84,11 +84,12 @@ def test_ac26_plan_without_an_l4(capsys, options):
     assert matrix_rest(lines, "FIRST", "GPU") == ["A100", "A100", "-"]
 
 
-@pytest.mark.parametrize("preset, first", [
-    ("gpt-oss-20b", ["L4", "L4", "-"]),
-    ("gpt-oss-120b", ["G4", "G4", "-"]),
-])
-def test_ac26_plan_of_other_presets(capsys, preset, first):
+@pytest.mark.parametrize("options, first", [
+    (["--preset", "gemma-4-12b"], ["L4", "L4", "-"]),
+    (["--hf-repo", "unsloth/gpt-oss-120b-GGUF", "--model-id", "gpt-oss-120b"],
+     ["G4", "G4", "-"]),
+], ids=["gemma-4-12b", "g4-only-by-repo"])
+def test_ac26_plan_of_other_presets(capsys, options, first):
     """The first GPU is L4 where the model runs on one, otherwise its cheapest tier."""
-    lines = plan(capsys, "--preset", preset)
+    lines = plan(capsys, *options)
     assert matrix_rest(lines, "FIRST", "GPU") == first

@@ -86,7 +86,7 @@ def select_matching_cudart_asset_url(
 
 
 def select_gguf_files(repo_files: list[str], quant: str) -> list[str]:
-    """Select all GGUF files/shards matching the requested quant tag (e.g. UD-IQ4_XS, Q4_K_M)."""
+    """Select all GGUF files/shards of the model that match the quant tag (e.g. UD-IQ4_XS)."""
     quant_upper = quant.upper()
     matched: list[str] = []
     for path in repo_files:
@@ -94,6 +94,9 @@ def select_gguf_files(repo_files: list[str], quant: str) -> list[str]:
             continue
         parts = path.upper().split("/")
         filename = parts[-1]
+        # Draft models and image encoders, which some repos offer with the same quant tag
+        if filename.startswith(("DFLASH-", "MTP-", "MMPROJ-")):
+            continue
         in_quant_dir = any(p == quant_upper for p in parts[:-1])
         token_match = bool(
             re.search(rf"(?:^|[-_.]){re.escape(quant_upper)}(?:$|[-_.])", filename)
@@ -452,6 +455,9 @@ def select_gguf_files(repo_files: list, quant: str) -> list:
             continue
         parts = path.upper().split("/")
         filename = parts[-1]
+        # Draft models and image encoders, which some repos offer with the same quant tag
+        if filename.startswith(("DFLASH-", "MTP-", "MMPROJ-")):
+            continue
         in_quant_dir = any(p == quant_upper for p in parts[:-1])
         token_match = bool(re.search(rf"(?:^|[-_.]){re.escape(quant_upper)}(?:$|[-_.])", filename))
         if in_quant_dir or token_match:

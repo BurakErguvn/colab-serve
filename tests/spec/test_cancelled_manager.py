@@ -15,8 +15,8 @@ from tests.spec.cancelled_support import assert_silent, leave, queued, release
 from tests.spec.shutdown_support import DeadProcess, eventually, lease_of, settle, ticks
 
 
-def devstral(env, **overrides):
-    return env.new(preset="devstral-small", orphan_check_seconds=0, **overrides)
+def qwen4(env, **overrides):
+    return env.new(preset="qwen4-35b-a3b", orphan_check_seconds=0, **overrides)
 
 
 async def got(task, timeout: float = 1.0):
@@ -29,7 +29,7 @@ async def got(task, timeout: float = 1.0):
                          ids=["three_leave", "nobody_leaves"])
 async def test_ac1_tier_is_chosen_from_the_requests_still_waiting(env, leavers, tier):
     """Cancelled requests leave the queue at once and do not count towards the GPU tier."""
-    b, m = devstral(env, burst_coalesce_seconds=0.3)
+    b, m = qwen4(env, burst_coalesce_seconds=0.3)
     tasks = [env.spawn(m.acquire()) for _ in range(4)]
     await ticks(5)
     assert queued(m) == 4
@@ -47,7 +47,7 @@ async def test_ac1_tier_is_chosen_from_the_requests_still_waiting(env, leavers, 
 
 async def test_ac2_everyone_leaving_while_coalescing_requests_no_gpu(env, caplog):
     """When the last waiter leaves during coalescing, the start is dropped without calling Colab."""
-    b, m = devstral(env, burst_coalesce_seconds=0.3)
+    b, m = qwen4(env, burst_coalesce_seconds=0.3)
     tasks = [env.spawn(m.acquire()) for _ in range(2)]
     await ticks(5)
     assert queued(m) == 2
@@ -71,7 +71,7 @@ async def test_ac2_everyone_leaving_while_coalescing_requests_no_gpu(env, caplog
 
 async def test_ac3_leaving_before_create_requests_no_gpu(env, caplog):
     """With nobody waiting, create_session is not called and a later request still gets a GPU."""
-    b, m = devstral(env)
+    b, m = qwen4(env)
     b.hold("usage")
     first = env.spawn(m.acquire())
     await got(b.reached["usage"].wait())
@@ -93,7 +93,7 @@ async def test_ac3_leaving_before_create_requests_no_gpu(env, caplog):
 
 async def test_ac3_request_arriving_after_the_last_one_left_is_not_lost(env, caplog):
     """A request that arrives after everyone left, but before the check, still gets a GPU."""
-    b, m = devstral(env)
+    b, m = qwen4(env)
     b.hold("usage")
     first = env.spawn(m.acquire())
     await got(b.reached["usage"].wait())
@@ -114,7 +114,7 @@ async def test_ac3_request_arriving_after_the_last_one_left_is_not_lost(env, cap
 
 async def test_ac3_departures_during_the_start_do_not_change_the_selected_tier(env):
     """Once the start is under way, requests that leave do not change the selected GPU tier."""
-    b, m = devstral(env, burst_coalesce_seconds=0.1)
+    b, m = qwen4(env, burst_coalesce_seconds=0.1)
     b.hold("usage")
     tasks = [env.spawn(m.acquire()) for _ in range(4)]
     await got(b.reached["usage"].wait())
@@ -134,7 +134,7 @@ async def test_ac3_departures_during_the_start_do_not_change_the_selected_tier(e
 # --------------------------------------------------------------------------- AC-4
 
 async def _two_waiting_on_an_unavailable_l4(env):
-    b, m = devstral(env)
+    b, m = qwen4(env)
     b.quota_fail = {"L4"}
     b.hold("create")
     tasks = [env.spawn(m.acquire()) for _ in range(2)]
@@ -171,7 +171,7 @@ async def test_ac4b_fallback_tier_is_requested_while_someone_still_waits(env):
 
 async def test_ac5_requested_gpu_finishes_starting_and_then_idles_out(env):
     """A GPU already requested finishes starting and is then stopped by the idle timeout."""
-    b, m = devstral(env, idle_timeout_seconds=0.8)
+    b, m = qwen4(env, idle_timeout_seconds=0.8)
     m.start_background_tasks()
     b.hold("bootstrap")
     request = env.spawn(m.acquire())
@@ -203,7 +203,7 @@ async def test_ac5_requested_gpu_finishes_starting_and_then_idles_out(env):
 @pytest.mark.parametrize("op", ["usage", "create", "bootstrap", "tunnel"])
 async def test_ac9a_start_begun_by_prewarm_continues_when_everyone_leaves(env, op):
     """A start begun by prewarm completes even if the prewarm call and all waiters leave."""
-    b, m = devstral(env)
+    b, m = qwen4(env)
     b.hold(op)
     warm = env.spawn(m.prewarm())
     await got(b.reached[op].wait())
@@ -223,7 +223,7 @@ async def test_ac9a_start_begun_by_prewarm_continues_when_everyone_leaves(env, o
 
 async def test_ac9a_prewarm_cancelled_while_coalescing_still_starts_the_gpu(env):
     """A start begun by prewarm is not dropped when it is cancelled during coalescing."""
-    b, m = devstral(env, burst_coalesce_seconds=0.2)
+    b, m = qwen4(env, burst_coalesce_seconds=0.2)
     warm = env.spawn(m.prewarm())
     await ticks(5)
     assert queued(m) == 1
@@ -236,7 +236,7 @@ async def test_ac9a_prewarm_cancelled_while_coalescing_still_starts_the_gpu(env)
 
 async def test_ac9b_prewarm_joining_a_start_keeps_waiting_when_the_starter_leaves(env):
     """A prewarm that joined another request's start still gets a ready GPU when that one leaves."""
-    b, m = devstral(env, burst_coalesce_seconds=0.2)
+    b, m = qwen4(env, burst_coalesce_seconds=0.2)
     request = env.spawn(m.acquire())
     await ticks(1)
     warm = env.spawn(m.prewarm())
@@ -251,7 +251,7 @@ async def test_ac9b_prewarm_joining_a_start_keeps_waiting_when_the_starter_leave
 
 async def test_ac9b_prewarm_that_only_joined_a_start_is_an_ordinary_waiter(env):
     """A prewarm that joined another request's start does not keep that start alive by leaving."""
-    b, m = devstral(env, burst_coalesce_seconds=0.2)
+    b, m = qwen4(env, burst_coalesce_seconds=0.2)
     request = env.spawn(m.acquire())
     await ticks(1)
     warm = env.spawn(m.prewarm())
@@ -304,7 +304,7 @@ async def _check_outcome(b, m, victim, second, where):
 @pytest.mark.parametrize("mode", MODES)
 async def test_ac10_cancel_at_every_turn_of_a_start(env, mode):
     """Whatever turn the cancel lands on, one GPU is requested and no lease is lost or stuck."""
-    _, m0 = devstral(env)
+    _, m0 = qwen4(env)
     uncut = env.spawn(m0.acquire())
     turns = 0
     while not uncut.done():
@@ -314,7 +314,7 @@ async def test_ac10_cancel_at_every_turn_of_a_start(env, mode):
     await release(uncut.result())
 
     for k in range(turns + 5):
-        b, m = devstral(env)
+        b, m = qwen4(env)
         first = env.spawn(m.acquire())
         early = env.spawn(m.acquire()) if mode == "before" else None
         await ticks(k)
@@ -328,7 +328,7 @@ async def test_ac10_cancel_at_every_turn_of_a_start(env, mode):
 
 async def test_ac11_cancelling_while_waiting_for_a_busy_manager_ends_at_once(env):
     """A request cancelled while another operation holds the manager ends at once, leaseless."""
-    b, m = devstral(env)
+    b, m = qwen4(env)
     first = await lease_of(m)
     m.active_session.tunnel.process = DeadProcess()
     b.hold("reconnect")

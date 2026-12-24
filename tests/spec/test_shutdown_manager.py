@@ -259,7 +259,7 @@ async def test_ac9_cancelling_a_prewarm_request_does_not_stop_the_startup(env):
 
 async def test_ac10_prewarm_settles_for_a_smaller_tier(env):
     """If the target tier has no quota, prewarm keeps the smaller tier it got and does not reopen."""
-    b, m = env.new(preset="devstral-small")
+    b, m = env.new(preset="qwen4-35b-a3b")
     b.quota_fail = {"A100"}
     await asyncio.wait_for(m.prewarm(agents=4, context=32768), 1)
     status = m.get_status()

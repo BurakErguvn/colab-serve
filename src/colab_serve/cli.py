@@ -105,12 +105,7 @@ def _load_settings(args: argparse.Namespace) -> Settings:
 
 
 def _cmd_presets() -> int:
-    header = (
-        f"{'PRESET':<18} {'ARCH':<14} {'4-BIT':<9} {'ELIGIBLE GPUS':<20} "
-        f"{'MAX SLOTS':<10} {'REASONING':<18} {'HF REPO'}"
-    )
-    print(header)
-    print("-" * len(header))
+    rows = [("PRESET", "ARCH", "4-BIT", "ELIGIBLE GPUS", "MAX SLOTS", "REASONING", "HF REPO")]
     for preset_id, prof in MODEL_PRESETS.items():
         tiers = build_tiers_for_profile(prof)
         ordered = sorted(tiers.values(), key=lambda t: t.rank)
@@ -121,10 +116,16 @@ def _cmd_presets() -> int:
         size_str = f"~{prof.vram_weights_gb:g} GB"
         max_slots = f"{ordered[0].parallel_slots}-{ordered[-1].parallel_slots}" if len(ordered) > 1 else str(ordered[0].parallel_slots)
         reason = "/".join(prof.reasoning_efforts) if prof.supports_reasoning else "off"
-        print(
-            f"{preset_id:<18} {arch:<14} {size_str:<9} {gpu_list:<20} "
-            f"{max_slots:<10} {reason:<18} {prof.hf_repo}"
-        )
+        rows.append((preset_id, arch, size_str, gpu_list, max_slots, reason, prof.hf_repo))
+
+    widths = [max(len(value) for value in column) for column in zip(*rows)]
+    header, *lines = (
+        "  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip() for row in rows
+    )
+    print(header)
+    print("-" * len(header))
+    for line in lines:
+        print(line)
     return 0
 
 
@@ -453,7 +454,7 @@ def _add_model_flags(parser: argparse.ArgumentParser) -> None:
         "--preset",
         type=str,
         default=None,
-        help="Built-in model preset (run `colab-serve presets` to list all 12 presets)",
+        help="Built-in model preset (run `colab-serve presets` to list them)",
     )
     parser.add_argument(
         "--hf-repo",

@@ -181,9 +181,9 @@ def assert_unsuitable(found: list[OrphanedSession]) -> None:
 
 
 @pytest.mark.parametrize("changes", [
-    dict(preset="gpt-oss-20b"),
+    dict(preset="qwen4-35b-a3b"),
     dict(default_quant="Q8_0"),
-    dict(hf_repo="a/b", model_id="devstral-small", upstream_model_alias="devstral-small"),
+    dict(hf_repo="a/b"),
     dict(remote_port=19999),
 ], ids=["preset", "quant", "repo", "port"])
 async def test_ac21_changed_model_settings_make_the_session_unsuitable(rig, changes):

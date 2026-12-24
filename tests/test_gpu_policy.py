@@ -27,6 +27,7 @@ from tests.test_context_routing import K, chat, completion, make_tiers
 from tests.test_sse_keepalive import CHAT, KEEPALIVE, SILENCE, plain_response, running, until
 
 QWEN4 = "qwen4-35b-a3b"
+NEMOTRON = "nemotron-cascade-3-30b"
 COMPLETIONS = "/v1/completions"
 ENOUGH = 60  # event loop turns after which nothing moves any more
 
@@ -82,10 +83,12 @@ def test_slot_context_always_follows_from_the_total(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("preset", "context"), [(QWEN4, 65_536), ("gpt-oss-20b", 65_536), ("devstral-2-123b", 73_728)]
+    ("slots", "context"),
+    [(None, 65_536), ({"T4": 56 * K, "L4": 64 * K}, 65_536), ({"G4": 72 * K}, 73_728)],
 )
-def test_models_report_the_largest_slot(preset, context):
-    models = build_public_models(Settings(preset=preset))
+def test_models_report_the_largest_slot(slots, context):
+    tiers = {} if slots is None else {"gpu_tiers": make_tiers(slots)}
+    models = build_public_models(Settings(preset=QWEN4, **tiers))
     assert {model["context_window"] for model in models} == {context}
 
 
@@ -101,11 +104,8 @@ TABLE: dict[str, dict[str, tuple[int, int]]] = {
     "gemma-4-26b-a4b": A100_G4,
     "gemma-4-31b": A100_G4,
     "gemma-4-12b": {"T4": (2, S64), "L4": (4, S64), **A100_G4},
-    "gpt-oss-20b": {"T4": (1, 57_344), "L4": (4, S64), **A100_G4},
-    "devstral-small": {"L4": (2, S64), **A100_G4},
-    "devstral-2-123b": {"G4": (3, 73_728)},
-    "gpt-oss-120b": {"G4": (8, S64)},
-    "llama-4-scout": {"G4": (8, S64)},
+    NEMOTRON: {"L4": (4, S64), **A100_G4},
+    "muse-glimmer-1.5-30b": {"L4": (4, S64), **A100_G4},
 }
 
 
@@ -206,7 +206,7 @@ def test_first_choice(slots, agents, ctx, tier):
 
 @pytest.mark.parametrize(
     ("preset", "count", "tier"),
-    [(QWEN4, 1, "L4"), (QWEN4, 3, "L4"), (QWEN4, 8, "L4"), ("gpt-oss-20b", 8, "L4"),
+    [(QWEN4, 1, "L4"), (QWEN4, 3, "L4"), (QWEN4, 8, "L4"), ("gemma-4-12b", 8, "L4"),
      ("glm-4.7-flash", 8, "A100")],
 )  # fmt: skip
 async def test_the_number_of_requests_does_not_choose_the_gpu(preset, count, tier):
@@ -220,7 +220,7 @@ async def test_the_number_of_requests_does_not_choose_the_gpu(preset, count, tie
     [
         (QWEN4, {"L4"}, ["L4", "A100"]),
         (QWEN4, {"L4", "A100"}, ["L4", "A100", "G4"]),
-        ("gpt-oss-20b", {"L4"}, ["L4", "T4"]),
+        ("gemma-4-12b", {"L4"}, ["L4", "T4"]),
     ],
 )
 async def test_the_next_gpu_is_tried_if_l4_is_not_available(preset, refused, tiers):
@@ -292,7 +292,7 @@ async def test_the_longest_prompt_that_stays_chooses_the_gpu(long_one_leaves):
 # --- The running GPU -----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("preset", [QWEN4, "devstral-small"])
+@pytest.mark.parametrize("preset", [QWEN4, NEMOTRON])
 async def test_load_does_not_replace_the_gpu(preset):
     b, m = make(preset=preset)
     leases = []
@@ -550,7 +550,7 @@ async def test_the_refusal_of_llama_server_reaches_the_client(stream, late):
 @pytest.mark.parametrize("busy", [True, False])
 @pytest.mark.parametrize("load", [(8, 1024), (1, 200_000)])
 async def test_prewarm_keeps_the_running_gpu(busy, load):
-    b, m = make(preset="devstral-small")
+    b, m = make(preset=QWEN4)
     lease = await within(m.acquire())
     if not busy:
         await lease.release()
@@ -590,12 +590,15 @@ async def test_prewarm_without_a_gpu_follows_the_number_of_agents(load, refused,
     assert (requested(b), b.n("stop")) == (tiers, 0)
 
 
+SMALL_T4 = {"T4": 56 * K, "L4": 64 * K, "A100": 64 * K}
+
+
 @pytest.mark.parametrize("arrival", [None, 0, 1, 4])
 async def test_the_context_of_a_prewarm_counts_after_its_caller_left(arrival):
     """T4 is the next cheaper GPU after L4, but its slots are smaller than the default context."""
     outcomes = set()
     for k in range(1, 40):  # event loop turns from the call to the leaving caller
-        b, m = make(preset="gpt-oss-20b")
+        b, m = make(gpu_tiers=make_tiers(SMALL_T4))
         b.quota_fail = {"L4"}
         prewarm = asyncio.create_task(m.prewarm())
         await ticks(k)
@@ -614,7 +617,7 @@ async def test_the_context_of_a_prewarm_counts_after_its_caller_left(arrival):
 
 
 async def test_a_longer_prompt_that_joins_a_prewarm_still_counts():
-    b, m = make(preset="gpt-oss-20b")
+    b, m = make(gpu_tiers=make_tiers(SMALL_T4))
     b.quota_fail = {"L4"}
     prewarm = asyncio.create_task(m.prewarm(context=32_768))
     await ticks(1)
@@ -705,8 +708,12 @@ def test_presets_show_the_gpus(capsys):
         ([], True, "L4 L4 -"),
         (["--quant", "UD-Q4_K_M"], False, "A100 A100 -"),
         (["--no-engram-offload"], False, "A100 A100 -"),
-        (["--preset", "gpt-oss-20b"], True, "L4 L4 -"),
-        (["--preset", "gpt-oss-120b"], False, "G4 G4 -"),
+        (["--preset", "gemma-4-12b"], True, "L4 L4 -"),
+        (
+            ["--hf-repo", "unsloth/gpt-oss-120b-GGUF", "--model-id", "gpt-oss-120b"],
+            False,
+            "G4 G4 -",
+        ),
     ],
 )
 def test_plan_shows_the_first_gpu(argv, on_l4, first, capsys):

@@ -41,7 +41,7 @@ def _clean_environment(monkeypatch):
 
 
 def make(**overrides: Any) -> tuple[LedgerBackend, ColabRuntimeManager]:
-    values = dict(preset="devstral-small", orphan_check_seconds=0)
+    values = dict(preset="qwen4-35b-a3b", orphan_check_seconds=0)
     backend = LedgerBackend()
     return backend, ColabRuntimeManager(make_settings(**(values | overrides)), backend)
 

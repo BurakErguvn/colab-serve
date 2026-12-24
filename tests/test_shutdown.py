@@ -295,7 +295,7 @@ async def test_prewarm_survives_a_cancelled_request():
 
 
 async def test_prewarm_accepts_a_smaller_tier():
-    b, m = make(preset="devstral-small")
+    b, m = make(preset="qwen4-35b-a3b")
     b.quota_fail = {"A100"}
     status = await within(1, m.prewarm(agents=4, context=32768))
     assert status["state"] == "ready"

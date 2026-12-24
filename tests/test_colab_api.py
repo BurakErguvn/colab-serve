@@ -578,7 +578,7 @@ def commands(fake, monkeypatch):
     """Environment for the command line, with a port on which no server listens."""
     monkeypatch.chdir(fake.root / "cwd")
     monkeypatch.setenv("COLAB_SERVE_PORT", str(free_port()))
-    monkeypatch.setenv("COLAB_SERVE_PRESET", "devstral-small")
+    monkeypatch.setenv("COLAB_SERVE_PRESET", "qwen4-35b-a3b")
     monkeypatch.setenv("COLAB_SERVE_STATE_DIR", str(fake.state))
     monkeypatch.setenv("COLAB_SERVE_COLAB_BINARY", str(fake.colab))
     monkeypatch.setenv("COLAB_SERVE_SSH_IDENTITY_PATH", str(fake.root / "no-key"))
@@ -756,7 +756,7 @@ class Service:
         env = {
             "PATH": os.environ["PATH"],
             "HOME": os.environ["HOME"],
-            "COLAB_SERVE_PRESET": "devstral-small",
+            "COLAB_SERVE_PRESET": "qwen4-35b-a3b",
             "COLAB_SERVE_COLAB_BINARY": str(fake.colab),
             "COLAB_SERVE_SSH_IDENTITY_PATH": str(fake.root / "no-key"),
             "COLAB_SERVE_STATE_DIR": str(fake.state),

@@ -56,7 +56,7 @@ async def test_ac1_start_takes_over_a_suitable_session_without_a_request(oenv):
     await start(m)
     await eventually(lambda: m.state == RuntimeState.READY, 1, "state READY")
     assert m.active_session.session_name == "o1"
-    configured = settings(preset="devstral-small")
+    configured = settings(preset="qwen4-35b-a3b")
     assert m.active_session.tunnel.local_port == configured.local_tunnel_port
     assert m.active_session.tunnel.remote_port == configured.remote_port
     assert status_field(m, "uptime_sec") >= 99

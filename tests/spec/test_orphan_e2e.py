@@ -55,7 +55,7 @@ class Service:
             "COLAB_SERVE_GOOGLE_CLOUD_PROJECT": PROJECT,
             "COLAB_SERVE_SSH_IDENTITY_PATH": str(tmp_path / "missing-identity"),
             "COLAB_SERVE_LOCAL_TUNNEL_PORT": str(self.tunnel_port),
-            "COLAB_SERVE_PRESET": "devstral-small",
+            "COLAB_SERVE_PRESET": "qwen4-35b-a3b",
             "COLAB_SERVE_STATE_DIR": str(tmp_path / "state"),
             "COLAB_SERVE_BURST_COALESCE_SECONDS": "0",
             "COLAB_SERVE_GRACEFUL_SHUTDOWN_SECONDS": "1",

@@ -92,7 +92,7 @@ class OrphanCommands(FakeCommands):
         super().__init__(root)
         self.state = root / "state"
         self.options: dict[str, Any] = dict(
-            preset="devstral-small",
+            preset="gemma-4-12b",
             colab_binary=str(self.colab),
             ssh_identity_path=str(root / "no-key"),
             state_dir=str(self.state),

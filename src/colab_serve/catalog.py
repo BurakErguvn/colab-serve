@@ -98,6 +98,10 @@ QWEN4_NON_THINKING_SAMPLING: dict[str, Any] = {
     "presence_penalty": 1.5,
 }
 
+# The model cards do not mention `min_p`, and llama.cpp would use 0.05 if it was not sent.
+NEMOTRON_SAMPLING: dict[str, Any] = {"temperature": 1.0, "top_p": 0.95, "top_k": 0, "min_p": 0.0}
+MUSE_SAMPLING: dict[str, Any] = {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0}
+
 
 @dataclass(frozen=True)
 class ModelProfile:
@@ -116,9 +120,9 @@ class ModelProfile:
     compact_quant: str | None = None
     offloadable_table_gb: float = 0.0
     engram_offload_tensor: str | None = None
-    # `compact_quant` was measured on an L4 with 2 slots of 64K and the offloadable table in host
-    # RAM, so the general L4 rules, which would skip that GPU, do not apply to it.
-    measured_on_l4: bool = False
+    # Files that were measured on an L4, and with how many slots of 64K. The offloadable table was in
+    # host RAM. The estimates would give these files fewer slots or no L4, so they are not used.
+    measured_l4_slots: dict[str, int] = field(default_factory=dict)
     supports_reasoning: bool = False
     reasoning_efforts: tuple[str, ...] = ()
     default_reasoning_effort: str = "high"
@@ -141,7 +145,7 @@ MODEL_PRESETS: dict[str, ModelProfile] = {
         vram_weights_gb=18.0,
         offloadable_table_gb=12.0,
         engram_offload_tensor="per_layer_token_embd=CPU",
-        measured_on_l4=True,
+        measured_l4_slots={"UD-IQ4_XS": 2},
         kv_kb_per_token_q8=10.0,
         max_native_ctx=1048576,
         default_quant="UD-Q4_K_M",
@@ -178,7 +182,7 @@ MODEL_PRESETS: dict[str, ModelProfile] = {
         vram_weights_gb=17.5,
         kv_kb_per_token_q8=24.0,
         max_native_ctx=262144,
-        default_quant="UD-Q4_K_M",
+        default_quant="Q4_K_M",
         supports_reasoning=False,
     ),
     "glm-4.7-flash": ModelProfile(
@@ -191,7 +195,7 @@ MODEL_PRESETS: dict[str, ModelProfile] = {
         vram_weights_gb=17.5,
         kv_kb_per_token_q8=16.0,
         max_native_ctx=131072,
-        default_quant="UD-Q4_K_M",
+        default_quant="Q4_K_M",
         supports_reasoning=True,
         reasoning_efforts=("off", "low", "high"),
         default_reasoning_effort="high",
@@ -221,7 +225,7 @@ MODEL_PRESETS: dict[str, ModelProfile] = {
         vram_weights_gb=18.5,
         kv_kb_per_token_q8=32.0,
         max_native_ctx=262144,
-        default_quant="UD-Q4_K_M",
+        default_quant="Q4_K_M",
         supports_reasoning=True,
         reasoning_efforts=("off", "low", "high"),
         default_reasoning_effort="high",
@@ -236,79 +240,46 @@ MODEL_PRESETS: dict[str, ModelProfile] = {
         vram_weights_gb=7.5,
         kv_kb_per_token_q8=24.0,
         max_native_ctx=131072,
-        default_quant="UD-Q4_K_M",
+        default_quant="Q4_K_M",
         supports_reasoning=True,
         reasoning_efforts=("off", "low", "high"),
         default_reasoning_effort="high",
     ),
-    "devstral-small": ModelProfile(
-        preset_id="devstral-small",
-        hf_repo="unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF",
-        family="devstral",
-        description="Mistral Devstral Small 2 24B Dense (SWE agent & codebase editing)",
-        total_params_b=24.0,
-        active_params_b=24.0,
-        vram_weights_gb=14.5,
-        kv_kb_per_token_q8=40.0,
-        max_native_ctx=131072,
-        default_quant="UD-Q4_K_M",
-        supports_reasoning=False,
-    ),
-    "devstral-2-123b": ModelProfile(
-        preset_id="devstral-2-123b",
-        hf_repo="unsloth/Devstral-2-123B-Instruct-2512-GGUF",
-        family="devstral",
-        description="Mistral Devstral 2 123B Dense (frontier SWE agent, G4 96GB tier)",
-        total_params_b=123.0,
-        active_params_b=123.0,
-        vram_weights_gb=71.0,
-        kv_kb_per_token_q8=88.0,
-        max_native_ctx=262144,
-        default_quant="UD-Q4_K_M",
-        supports_reasoning=False,
-    ),
-    "gpt-oss-20b": ModelProfile(
-        preset_id="gpt-oss-20b",
-        hf_repo="unsloth/gpt-oss-20b-GGUF",
-        family="gpt_oss",
-        description="OpenAI gpt-oss-20b MoE (3.6B active, MXFP4/Q4, fits on every Colab GPU)",
-        total_params_b=21.0,
-        active_params_b=3.6,
-        vram_weights_gb=12.0,
-        kv_kb_per_token_q8=18.0,
-        max_native_ctx=131072,
+    "nemotron-cascade-3-30b": ModelProfile(
+        preset_id="nemotron-cascade-3-30b",
+        hf_repo="mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-i1-GGUF",
+        family="nemotron",
+        description="NVIDIA Nemotron Cascade 3 30B MoE (3B active, 4 agents at once on an L4, 1M ctx)",
+        total_params_b=31.6,
+        active_params_b=3.0,
+        vram_weights_gb=22.8,
+        measured_l4_slots={"IQ4_XS": 4, "Q4_K_S": 2},
+        kv_kb_per_token_q8=6.0,
+        max_native_ctx=1048576,
         default_quant="Q4_K_M",
+        compact_quant="IQ4_XS",
         supports_reasoning=True,
-        reasoning_efforts=("low", "medium", "high"),
-        default_reasoning_effort="medium",
+        reasoning_efforts=("off", "high"),
+        default_reasoning_effort="high",
+        sampling_thinking=dict(NEMOTRON_SAMPLING),
+        sampling_non_thinking=dict(NEMOTRON_SAMPLING),
     ),
-    "gpt-oss-120b": ModelProfile(
-        preset_id="gpt-oss-120b",
-        hf_repo="unsloth/gpt-oss-120b-GGUF",
-        family="gpt_oss",
-        description="OpenAI gpt-oss-120b MoE (5.1B active, high reasoning, G4 96GB tier)",
-        total_params_b=117.0,
-        active_params_b=5.1,
-        vram_weights_gb=65.0,
-        kv_kb_per_token_q8=28.0,
-        max_native_ctx=131072,
-        default_quant="Q4_K_M",
+    "muse-glimmer-1.5-30b": ModelProfile(
+        preset_id="muse-glimmer-1.5-30b",
+        hf_repo="meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        family="muse",
+        description="Meta Muse Glimmer 1.5 30B Dense (always thinks, 4 agents at once on an L4, 1M ctx)",
+        total_params_b=27.9,
+        active_params_b=27.9,
+        vram_weights_gb=14.6,
+        measured_l4_slots={"INT4-Q4_K": 4},
+        kv_kb_per_token_q8=8.0,
+        max_native_ctx=1048576,
+        default_quant="INT4-Q4_K",
         supports_reasoning=True,
-        reasoning_efforts=("low", "medium", "high"),
-        default_reasoning_effort="medium",
-    ),
-    "llama-4-scout": ModelProfile(
-        preset_id="llama-4-scout",
-        hf_repo="unsloth/Llama-4-Scout-17B-16E-Instruct-GGUF",
-        family="llama4",
-        description="Meta Llama 4 Scout 109B MoE (17B active, long-context, G4 96GB tier)",
-        total_params_b=109.0,
-        active_params_b=17.0,
-        vram_weights_gb=60.0,
-        kv_kb_per_token_q8=40.0,
-        max_native_ctx=262144,
-        default_quant="UD-Q4_K_M",
-        supports_reasoning=False,
+        reasoning_efforts=("low", "medium", "high", "xhigh"),
+        default_reasoning_effort="high",
+        sampling_thinking=dict(MUSE_SAMPLING),
     ),
 }
 
@@ -403,7 +374,10 @@ def resolve_model_profile(
         key = preset.strip().lower()
         if key not in MODEL_PRESETS:
             available = ", ".join(sorted(MODEL_PRESETS))
-            raise ValueError(f"Unknown preset '{preset}'. Available presets: {available}")
+            raise ValueError(
+                f"Unknown preset '{preset}'. Available presets: {available}. To run another GGUF "
+                "repo, remove the preset and use --hf-repo with --model-id."
+            )
         return MODEL_PRESETS[key]
 
     # Match by model_id or hf_repo against known presets
