@@ -119,13 +119,8 @@ class Settings(BaseSettings):
     gpu_tiers: dict[str, GPUTierConfig] = Field(default_factory=dict)
 
     _model_profile: ModelProfile | None = PrivateAttr(default=None)
-    _given_model_settings: dict[str, Any] = PrivateAttr(default_factory=dict)
 
     def model_post_init(self, __context: Any) -> None:
-        # Kept apart, because the next line also sets the fields that were not given.
-        self._given_model_settings = {
-            name: getattr(self, name) for name in MODEL_FIELDS if name in self.model_fields_set
-        }
         self.recompute_profile_and_tiers(explicit_fields=set(self.model_fields_set))
 
     def recompute_profile_and_tiers(self, explicit_fields: set[str] | None = None) -> None:
@@ -167,11 +162,6 @@ class Settings(BaseSettings):
                 allow_measured_l4=self.enable_engram_offload
                 and self.hf_repo.strip().lower() == profile.hf_repo.lower(),
             )
-
-    @property
-    def given_model_settings(self) -> dict[str, Any]:
-        """The model settings that were given, before the preset supplied the others."""
-        return dict(self._given_model_settings)
 
     @property
     def model_profile(self) -> ModelProfile:

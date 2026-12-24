@@ -47,6 +47,8 @@ OLD_EXAMPLE = {
     "ENABLE_ENGRAM_OFFLOAD": "true",
     "DEFAULT_REASONING_EFFORT": "high",
 }
+TOO_LARGE = "bartowski/Llama-3.1-405B-Instruct-GGUF"  # fits on no GPU
+ODD_NAME = 'a%b$c "d"\\e'
 PRESET_GLM = ("--preset", "glm-4.7-flash")
 SOURCES = pytest.mark.parametrize("source", ["environment", "dotenv"])
 PLATFORMS = pytest.mark.parametrize("platform", ["linux", "darwin"])
@@ -291,6 +293,38 @@ def test_overridden_value_leaves_no_trace(give, plan, source, values, flags):
     assert output == plan(*flags)
 
 
+@SOURCES
+@pytest.mark.parametrize(
+    "values, flags",
+    [
+        ({"HF_REPO": TOO_LARGE}, PRESET_GLM),
+        ({"HF_REPO": TOO_LARGE}, ["--hf-repo", LLAMA]),
+        ({"HF_REPO": LLAMA, "DEFAULT_QUANT": "F16"}, ["--hf-repo", LLAMA, "--quant", "Q4_K_M"]),
+    ],
+)
+def test_flag_replaces_a_model_that_fits_nowhere(give, plan, install, source, values, flags):
+    give(source, values)
+    settings, output = serve(*flags), plan(*flags)
+    installed = result(install("linux", *flags).settings())
+    give(source, {})
+    assert result(settings) == installed == result(serve(*flags))
+    assert output == plan(*flags)
+
+
+@SOURCES
+@pytest.mark.parametrize("command", [["plan"], ["serve"], ["service", "install"]])
+def test_model_that_fits_nowhere_is_reported(give, capsys, monkeypatch, source, command):
+    monkeypatch.setattr(sys, "platform", "linux")
+    give(source, {"HF_REPO": TOO_LARGE})
+    assert cli.main(command) == 1
+    error = capsys.readouterr().err
+    assert "exceeds the usable VRAM" in error and "Traceback" not in error
+    assert not systemd_unit_path().exists()
+    # Code that creates the settings by itself gets the exception, as before.
+    with pytest.raises(ValueError, match="exceeds the usable VRAM"):
+        Settings()
+
+
 # --- Values that are not a choice -----------------------------------------------------------
 
 
@@ -401,7 +435,8 @@ def test_engram_offload_for_a_model_without_it(give, plan, source):
 
 def systemd_words(text: str, special: str) -> list[str]:
     """Split a line of a unit as systemd does; the `special` characters have to be doubled."""
-    words = shlex.split(text)
+    line_breaks = {"n": "\n", "r": "\r"}
+    words = shlex.split(re.sub(r"\\(.)", lambda m: line_breaks.get(m[1], m[0]), text))
     for char in special:
         for word in words:
             assert all(len(run) % 2 == 0 for run in re.findall(f"{re.escape(char)}+", word)), word
@@ -480,10 +515,12 @@ def install(monkeypatch):
         ({"UPSTREAM_MODEL_ALIAS": "foo", "MODEL_ID": "bar"}, []),
         ({"GPU_TIERS": A100_ONLY}, []),
         ({"GPU_TIERS": json.dumps(json.loads(A100_ONLY), indent=2)}, []),
-        ({"MODEL_ID": 'a%b$c "d"\\e'}, []),
+        ({"MODEL_ID": ODD_NAME}, []),
+        ({"MODEL_ID": "two\nlines"}, []),
         ({"ENABLE_ANTI_LOOP": "false"}, []),
         ({"HF_REPO": LLAMA}, PRESET_GLM),
-        ({}, ["--model-id", 'a%b$c "d"\\e']),
+        ({}, ["--model-id", ODD_NAME]),
+        ({}, ["--model-id", "two\nlines"]),
         ({}, ["--model-id", "it's $HOME"]),
     ],
 )
@@ -543,6 +580,53 @@ def test_given_file_wins_over_the_environment(install, platform, own, monkeypatc
     assert settings.model_profile.preset_id == "glm-4.7-flash"
     # What the file does not contain still comes from the environment.
     assert settings.default_reasoning_effort == "low"
+
+
+@PLATFORMS
+def test_given_file_replaces_a_model_that_fits_nowhere(install, platform, monkeypatch):
+    write_file("given.env", {"HF_REPO": LLAMA})
+    monkeypatch.setenv("COLAB_SERVE_HF_REPO", TOO_LARGE)
+    assert install(platform, "--env-file", "given.env").settings().hf_repo == LLAMA
+
+
+@PLATFORMS
+@pytest.mark.parametrize(
+    "values", [{"MODEL_ID": ODD_NAME}, {"MODEL_ID": "two\nlines"}, {"GPU_TIERS": A100_ONLY}]
+)
+def test_values_beside_a_given_file_arrive_unchanged(give, install, platform, values):
+    write_file("given.env", {"DEFAULT_REASONING_EFFORT": "low"})
+    give("environment", {**values, "DEFAULT_REASONING_EFFORT": "low"})
+    expected = result(serve())
+    give("environment", values)
+    service = install(platform, "--env-file", "given.env")
+    assert result(service.settings()) == expected
+    if platform == "linux":  # in `Environment=`, `$` is an ordinary character
+        assert "$$" not in service.definition
+
+
+@pytest.mark.parametrize("in_flag", [False, True])
+def test_line_breaks_stay_inside_the_value(install, in_flag, monkeypatch):
+    name = "a\r\nExecStartPre=/bin/false\rb"
+    flags = ["--model-id", name] if in_flag else []
+    if not in_flag:
+        monkeypatch.setenv("COLAB_SERVE_MODEL_ID", name)
+    service = install("linux", *flags)
+    assert service.settings().model_id == name
+    assert not [x for x in service.definition.splitlines() if x.startswith("ExecStartPre")]
+
+
+@pytest.mark.parametrize("model", ["", "my-model"])
+@pytest.mark.parametrize("folder", ["a$b", "a${HOME}b", "a%hb", "a\\eb", "it's", 'a"b', "a b"])
+def test_path_of_python_arrives_unchanged(install, monkeypatch, folder, model):
+    if model:
+        monkeypatch.setenv("COLAB_SERVE_MODEL_ID", model)
+    monkeypatch.setattr(sys, "executable", f"/opt/{folder}/bin/python")
+    service = install("linux")
+    assert service.settings().model_id == (model or "qwen4-35b-a3b")
+    # systemd refuses these characters in the path of the program itself.
+    program = re.search(r"^ExecStart=(.*)$", service.definition, re.MULTILINE)[1]
+    if set(folder) & set("\\'\""):
+        assert program.startswith("/usr/bin/env ")
 
 
 def test_definition_without_model_settings_stays_the_same(install, monkeypatch):

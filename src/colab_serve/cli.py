@@ -10,7 +10,7 @@ import shutil
 import socket
 import sys
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 import httpx
 import uvicorn
@@ -41,36 +41,54 @@ from colab_serve.tier_selector import (
 )
 
 
-def _apply_model_args(args: argparse.Namespace, settings: Settings) -> None:
-    """Add the flags to the model settings from the environment and `.env`; the flags win."""
+class _CommandSettings(Settings):
+    """Settings whose model is not resolved yet, because a flag may still replace it."""
+
+    def model_post_init(self, __context: Any) -> None:
+        pass
+
+
+def _load_settings(args: argparse.Namespace) -> Settings:
+    """Load the settings of a command. A flag wins over the environment, and that over `.env`."""
+    flags = vars(args)
+    from_file: dict[str, Any] = {}
+    if flags.get("env_file"):  # given to `service install`, where it wins over the environment
+        from_file = DotEnvSettingsSource(Settings, env_file=flags["env_file"])()
+    settings = _CommandSettings(**{k: v for k, v in from_file.items() if k in MODEL_FIELDS})
+
     # An empty value means that the setting is not given.
-    given = {name: value for name, value in settings.given_model_settings.items() if value != ""}
+    given = {
+        name: value
+        for name in MODEL_FIELDS
+        if name in settings.model_fields_set and (value := getattr(settings, name)) != ""
+    }
     # `.env.example` used to contain these defaults, so in a copy of it they are not a choice.
     for name in ("hf_repo", "model_id"):
         if given.get(name, "").strip().lower() == Settings.model_fields[name].default.lower():
             del given[name]
 
-    if args.preset:  # chooses the model, so the one from the environment does not apply
+    if flags.get("preset"):  # chooses the model, so the one from the environment does not apply
         for name in ("hf_repo", "model_id", "upstream_model_alias"):
             given.pop(name, None)
-        given["preset"] = args.preset
-    if args.hf_repo:
-        given["hf_repo"] = args.hf_repo
-    if args.model_id:
-        given["model_id"] = given["upstream_model_alias"] = args.model_id
+        given["preset"] = flags["preset"]
+    if flags.get("hf_repo"):
+        given["hf_repo"] = flags["hf_repo"]
+    if flags.get("model_id"):
+        given["model_id"] = given["upstream_model_alias"] = flags["model_id"]
     elif "model_id" in given:
         given.setdefault("upstream_model_alias", given["model_id"])
-    if args.quant:
-        given["default_quant"] = args.quant
-    if args.no_reasoning:
+    if flags.get("quant"):
+        given["default_quant"] = flags["quant"]
+    if flags.get("no_reasoning"):
         given["enable_reasoning_controls"] = False
-    if args.no_engram_offload:
+    if flags.get("no_engram_offload"):
         given["enable_engram_offload"] = False
 
     for name in MODEL_FIELDS:
         default = Settings.model_fields[name].get_default(call_default_factory=True)
         setattr(settings, name, given.get(name, default))
     settings.recompute_profile_and_tiers(explicit_fields=set(given))
+    return settings
 
 
 def _cmd_presets() -> int:
@@ -97,8 +115,7 @@ def _cmd_presets() -> int:
     return 0
 
 
-def _cmd_plan(args: argparse.Namespace, settings: Settings) -> int:
-    _apply_model_args(args, settings)
+def _cmd_plan(settings: Settings) -> int:
     prof = settings.model_profile
     tiers = settings.gpu_tiers
     ordered = sorted(tiers.values(), key=lambda t: t.rank)
@@ -227,7 +244,6 @@ def _cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
         settings.idle_timeout_seconds = args.idle_timeout
     if args.coalesce is not None:
         settings.burst_coalesce_seconds = args.coalesce
-    _apply_model_args(args, settings)
 
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,
@@ -548,12 +564,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    settings = Settings()
+    try:
+        settings = _load_settings(args)
+    except ValueError as exc:  # for example an unknown preset, or a model that fits on no GPU
+        print(f"colab-serve: error: {exc}", file=sys.stderr)
+        return 1
 
     if args.command == "presets":
         return _cmd_presets()
     if args.command == "plan":
-        return _cmd_plan(args, settings)
+        return _cmd_plan(settings)
     if args.command == "check":
         return _cmd_check(settings)
     if args.command == "serve":

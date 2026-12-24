@@ -65,22 +65,26 @@ def build_serve_argv(python_executable: str, serve_args: list[str]) -> list[str]
 
 def _systemd_quote(text: str) -> str:
     """Quote `text` for a systemd unit. In `ExecStart=`, `$` has to be doubled as well."""
-    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
-    return f'"{escaped}"'
+    for char, escaped in (("\\", r"\\"), ('"', r"\""), ("\n", r"\n"), ("\r", r"\r"), ("%", "%%")):
+        text = text.replace(char, escaped)
+    return f'"{text}"'
 
 
 def _exec_start(argv: list[str], overrides: dict[str, str]) -> str:
     """Return the command line that runs `argv` with the variables in `overrides`."""
-    program, *arguments = argv
-    words = [shlex.quote(program)]
-    for argument in arguments:
-        if any(char in argument for char in "\\%$"):  # special to systemd in any quotes
-            words.append(_systemd_quote(argument).replace("$", "$$"))
+
+    def has_any(text: str, chars: str) -> bool:
+        return any(char in text for char in chars)
+
+    words = [_systemd_quote(f"{k}={v}").replace("$", "$$") for k, v in overrides.items()]
+    for word in argv:
+        if has_any(word, "\\%$\n\r"):  # special to systemd in any quotes
+            words.append(_systemd_quote(word).replace("$", "$$"))
         else:
-            words.append(shlex.quote(argument))
-    if overrides:
-        assignments = [_systemd_quote(f"{k}={v}").replace("$", "$$") for k, v in overrides.items()]
-        words = ["/usr/bin/env", *assignments, *words]
+            words.append(shlex.quote(word))
+    # systemd refuses some characters in the path of the program, but not in its arguments.
+    if overrides or has_any(argv[0], "\\%$\n\r'\""):
+        words.insert(0, "/usr/bin/env")
     return " ".join(words)
 
 
