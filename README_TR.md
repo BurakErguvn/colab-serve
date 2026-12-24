@@ -156,6 +156,8 @@ uv run colab-serve service restart
 uv run colab-serve service uninstall
 ```
 
+`service install`, o anki ortamdaki model ayarlarını da servise aktarır, örneğin `COLAB_SERVE_PRESET`. `COLAB_SERVE_HF_TOKEN` kopyalanmaz; onu `.env` dosyasına yazın. Servis zaten çalışıyorsa yeniden kurduktan sonra `service restart` çalıştırın.
+
 Servis durdurulunca süren yanıtlara bitmeleri için en çok 30 saniye verilir, GPU bekleyen istekler `503` alır ve Colab oturumu kapatılır. Bu en çok yaklaşık 40 saniye sürer. Colab bu sürede yanıt vermezse günlükte oturumun adı yazar; `colab-serve stop --force-colab` onu kapatır.
 
 colab-serve çökerse ya da elektrik kesilirse Colab oturumu açık kalabilir. Yeniden başlayan colab-serve ikinci bir GPU istemeden ona bağlanır; oturum güncel ayarlara uymuyorsa kapatır. Yalnızca kendi kaydettiği oturumlara dokunur; not defterlerine ve elle açtığınız oturumlara dokunmaz. `colab-serve service restart` olağan bir durdurmadır, GPU'yu da kapatır.
@@ -240,7 +242,9 @@ GPU'nun açılması dakikalar sürer. `"stream": true` ile gelen istekte, her 10
 
 ## Yapılandırma
 
-`.env.example` dosyasını `.env` olarak kopyalayıp düzenleyebilir veya `COLAB_SERVE_*` ortam değişkenlerini kullanabilirsiniz.
+`.env.example` dosyasını `.env` olarak kopyalayıp düzenleyebilir veya `COLAB_SERVE_*` ortam değişkenlerini kullanabilirsiniz. Bütün seçenekler [`.env.example`](.env.example) dosyasındadır.
+
+`serve` ve `plan` için öncelik sırası: komut satırı bayrağı, ortam değişkeni, `.env`, hazır ayar. Komut satırındaki `--preset`, ortamda ya da `.env`'de yazılı model deposunun ve adının da yerine geçer.
 
 ---
 

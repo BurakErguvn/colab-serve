@@ -63,16 +63,50 @@ def build_serve_argv(python_executable: str, serve_args: list[str]) -> list[str]
     return [python_executable, "-m", "colab_serve.cli", "serve", *serve_args]
 
 
+def _systemd_quote(text: str) -> str:
+    """Quote `text` for a systemd unit. In `ExecStart=`, `$` has to be doubled as well."""
+    for char, escaped in (("\\", r"\\"), ('"', r"\""), ("\n", r"\n"), ("\r", r"\r"), ("%", "%%")):
+        text = text.replace(char, escaped)
+    return f'"{text}"'
+
+
+def _exec_start(argv: list[str], overrides: dict[str, str]) -> str:
+    """Return the command line that runs `argv` with the variables in `overrides`."""
+
+    def has_any(text: str, chars: str) -> bool:
+        return any(char in text for char in chars)
+
+    # systemd refuses some characters in the path of the program, but not in its arguments.
+    use_env = bool(overrides) or has_any(argv[0], "\\%$\n\r'\"")
+    if use_env and "=" in argv[0]:  # `env` would take the path for a variable
+        argv = ["/bin/sh", "-c", 'exec "$0" "$@"', *argv]
+    words = [_systemd_quote(f"{k}={v}").replace("$", "$$") for k, v in overrides.items()]
+    for word in argv:
+        if has_any(word, "\\%$\n\r"):  # special to systemd in any quotes
+            words.append(_systemd_quote(word).replace("$", "$$"))
+        else:
+            words.append(shlex.quote(word))
+    if use_env:
+        words.insert(0, "/usr/bin/env")
+    return " ".join(words)
+
+
 def render_systemd_unit(
     argv: list[str],
     working_dir: Path,
     env_path: str,
     env_file: Path | None = None,
     environment: dict[str, str] | None = None,
+    overrides: dict[str, str] | None = None,
 ) -> str:
-    """Render a Linux `systemd --user` unit file for colab-serve."""
-    env_lines = "".join(f'Environment="{k}={v}"\n' for k, v in (environment or {}).items())
-    exec_start = " ".join(shlex.quote(part) for part in argv)
+    """Render a Linux `systemd --user` unit file for colab-serve.
+
+    `env_file` wins over `environment`, whatever the order of the lines. `overrides` win over both.
+    """
+    env_lines = "".join(
+        f"Environment={_systemd_quote(f'{k}={v}')}\n" for k, v in (environment or {}).items()
+    )
+    exec_start = _exec_start(argv, overrides or {})
     env_file_line = f"EnvironmentFile=-{env_file}\n" if env_file is not None else ""
     return (
         "[Unit]\n"
@@ -128,10 +162,12 @@ def install_service(
     working_dir: Path | None = None,
     env_file: Path | None = None,
     environment: dict[str, str] | None = None,
+    overrides: dict[str, str] | None = None,
 ) -> Path:
     """Install and start colab-serve as a user background service.
 
-    `environment` holds variables that the service cannot get from anywhere else.
+    `environment` and `overrides` hold variables that the service cannot get from anywhere else.
+    On Linux, the service also reads a file: it wins over `environment`, but not over `overrides`.
     """
     cwd = (working_dir or Path.cwd()).resolve()
     argv = build_serve_argv(sys.executable, serve_args)
@@ -141,7 +177,7 @@ def install_service(
         unit_file = systemd_unit_path()
         unit_file.parent.mkdir(parents=True, exist_ok=True)
         resolved_env = env_file.resolve() if env_file else (cwd / ".env" if (cwd / ".env").exists() else None)
-        unit_text = render_systemd_unit(argv, cwd, env_path, resolved_env, environment)
+        unit_text = render_systemd_unit(argv, cwd, env_path, resolved_env, environment, overrides)
         unit_file.write_text(unit_text, encoding="utf-8")
 
         _run(["systemctl", "--user", "daemon-reload"])
@@ -153,7 +189,8 @@ def install_service(
         log_file = launchd_log_path()
         plist_file.parent.mkdir(parents=True, exist_ok=True)
         log_file.parent.mkdir(parents=True, exist_ok=True)
-        plist_bytes = render_launchd_plist(argv, cwd, env_path, log_file, environment)
+        variables = {**(environment or {}), **(overrides or {})}
+        plist_bytes = render_launchd_plist(argv, cwd, env_path, log_file, variables)
         plist_file.write_bytes(plist_bytes)
 
         domain = f"gui/{os.getuid()}"

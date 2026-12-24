@@ -13,6 +13,21 @@ from colab_serve.catalog import ModelProfile, resolve_model_profile
 
 ReasoningEffort = Literal["off", "low", "medium", "high", "xhigh"]
 
+# The settings that choose the model and how it is served. The preset supplies those that are given
+# neither as a flag, nor in the environment, nor in `.env`.
+MODEL_FIELDS = (
+    "preset",
+    "hf_repo",
+    "model_id",
+    "upstream_model_alias",
+    "default_quant",
+    "enable_reasoning_controls",
+    "enable_engram_offload",
+    "enable_anti_loop",
+    "default_reasoning_effort",
+    "gpu_tiers",
+)
+
 
 def clean_project_id(value: str | None) -> str | None:
     """Return a Google Cloud project ID without surrounding spaces, or None if it cannot be one."""
@@ -132,7 +147,7 @@ class Settings(BaseSettings):
             self.upstream_model_alias = (
                 "Qwen4-35B-A3B" if profile.preset_id == "qwen4-35b-a3b" else self.model_id
             )
-        if "enable_reasoning_controls" not in explicit:
+        if "enable_reasoning_controls" not in explicit or not profile.supports_reasoning:
             self.enable_reasoning_controls = profile.supports_reasoning
         if "default_reasoning_effort" not in explicit and profile.supports_reasoning:
             self.default_reasoning_effort = profile.default_reasoning_effort  # type: ignore[assignment]

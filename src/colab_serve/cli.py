@@ -10,10 +10,11 @@ import shutil
 import socket
 import sys
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 import httpx
 import uvicorn
+from pydantic import create_model
 from pydantic_settings import DotEnvSettingsSource, EnvSettingsSource
 from uvicorn.config import STARTUP_FAILURE
 
@@ -25,7 +26,7 @@ from colab_serve.colab_driver import (
     ColabCLIBackend,
     ColabDriverError,
 )
-from colab_serve.config import Settings, clean_project_id
+from colab_serve.config import MODEL_FIELDS, Settings, clean_project_id
 from colab_serve.server import create_app
 from colab_serve.service import (
     install_service,
@@ -41,27 +42,66 @@ from colab_serve.tier_selector import (
 )
 
 
-def _apply_model_args(args: argparse.Namespace, settings: Settings) -> None:
-    explicit: set[str] = set()
-    if getattr(args, "preset", None):
-        settings.preset = args.preset
-    if getattr(args, "hf_repo", None):
-        settings.hf_repo = args.hf_repo
-        explicit.add("hf_repo")
-    if getattr(args, "model_id", None):
-        settings.model_id = args.model_id
-        settings.upstream_model_alias = args.model_id
-        explicit.update({"model_id", "upstream_model_alias"})
-    if getattr(args, "quant", None):
-        settings.default_quant = args.quant
-        explicit.add("default_quant")
-    if getattr(args, "no_reasoning", False):
-        settings.enable_reasoning_controls = False
-        explicit.add("enable_reasoning_controls")
-    if getattr(args, "no_engram_offload", False):
-        settings.enable_engram_offload = False
-        explicit.add("enable_engram_offload")
-    settings.recompute_profile_and_tiers(explicit_fields=explicit)
+class _CommandSettings(Settings):
+    """Settings whose model is not resolved yet, because a flag may still replace it."""
+
+    def model_post_init(self, __context: Any) -> None:
+        pass
+
+
+# For the commands that do not use the model. They take any value for its settings, so that a wrong
+# one does not keep `stop` from stopping a GPU.
+_SettingsWithoutModel = create_model(
+    "_SettingsWithoutModel",
+    __base__=_CommandSettings,
+    **{name: (Any, None) for name in MODEL_FIELDS},
+)
+
+
+def _load_settings(args: argparse.Namespace) -> Settings:
+    """Load the settings of a command. A flag wins over the environment, and that over `.env`."""
+    if args.command not in ("serve", "plan") and getattr(args, "service_action", None) != "install":
+        return _SettingsWithoutModel()
+
+    env_file = getattr(args, "env_file", None)
+    from_file: dict[str, Any] = {}
+    if env_file:  # given to `service install`, where it wins over the environment
+        from_file = DotEnvSettingsSource(Settings, env_file=env_file)()
+    settings = _CommandSettings(**{k: v for k, v in from_file.items() if k in MODEL_FIELDS})
+
+    # An empty value means that the setting is not given.
+    given = {
+        name: value
+        for name in MODEL_FIELDS
+        if name in settings.model_fields_set and (value := getattr(settings, name)) != ""
+    }
+    # `.env.example` used to contain these defaults, so in a copy of it they are not a choice.
+    for name in ("hf_repo", "model_id"):
+        if given.get(name, "").strip().lower() == Settings.model_fields[name].default.lower():
+            del given[name]
+
+    if args.preset:  # chooses the model, so the one from the environment does not apply
+        for name in ("hf_repo", "model_id", "upstream_model_alias"):
+            given.pop(name, None)
+        given["preset"] = args.preset
+    if args.hf_repo:
+        given["hf_repo"] = args.hf_repo
+    if args.model_id:
+        given["model_id"] = given["upstream_model_alias"] = args.model_id
+    elif "model_id" in given:
+        given.setdefault("upstream_model_alias", given["model_id"])
+    if args.quant:
+        given["default_quant"] = args.quant
+    if args.no_reasoning:
+        given["enable_reasoning_controls"] = False
+    if args.no_engram_offload:
+        given["enable_engram_offload"] = False
+
+    for name in MODEL_FIELDS:
+        default = Settings.model_fields[name].get_default(call_default_factory=True)
+        setattr(settings, name, given.get(name, default))
+    settings.recompute_profile_and_tiers(explicit_fields=set(given))
+    return settings
 
 
 def _cmd_presets() -> int:
@@ -88,8 +128,7 @@ def _cmd_presets() -> int:
     return 0
 
 
-def _cmd_plan(args: argparse.Namespace, settings: Settings) -> int:
-    _apply_model_args(args, settings)
+def _cmd_plan(settings: Settings) -> int:
     prof = settings.model_profile
     tiers = settings.gpu_tiers
     ordered = sorted(tiers.values(), key=lambda t: t.rank)
@@ -218,7 +257,6 @@ def _cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
         settings.idle_timeout_seconds = args.idle_timeout
     if args.coalesce is not None:
         settings.burst_coalesce_seconds = args.coalesce
-    _apply_model_args(args, settings)
 
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,
@@ -340,17 +378,38 @@ def _service_project(env_file: Path | None) -> tuple[str | None, str | None]:
     return own, clean_project_id(given if given is not None else own or local)
 
 
+def _model_variables(source: EnvSettingsSource) -> dict[str, str]:
+    """Return the model settings of `source` as environment variables."""
+    variables: dict[str, str] = {}
+    for name in MODEL_FIELDS:
+        value = source.env_vars.get(f"colab_serve_{name}")
+        if value is None:
+            continue
+        if name == "gpu_tiers":  # a value in a systemd unit has to fit on one line
+            value = json.dumps(json.loads(value))
+        variables[f"COLAB_SERVE_{name.upper()}"] = value
+    return variables
+
+
 def _cmd_service(args: argparse.Namespace, settings: Settings) -> int:
     action = args.service_action
     if action == "install":
         serve_args = _collect_serve_args(args)
         env_file = Path(args.env_file) if args.env_file else None
         written, used = _service_project(env_file)
+        environment = {PROJECT_VARIABLE: written} if written else {}
+        overrides = _model_variables(EnvSettingsSource(Settings))
+        if env_file is not None:  # wins over the environment of this command, unlike `.env`
+            environment |= overrides
+            overrides = {}
+            if sys.platform == "darwin":  # launchd cannot read a file
+                environment |= _model_variables(DotEnvSettingsSource(Settings, env_file=env_file))
         path = install_service(
             serve_args,
             colab_binary=settings.colab_binary,
             env_file=env_file,
-            environment={PROJECT_VARIABLE: written} if written else None,
+            environment=environment,
+            overrides=overrides,
         )
         print(f"[OK] Installed and started background service: {path}")
         print("     Zero Colab credits are used while idle; GPUs only start on incoming requests.")
@@ -501,7 +560,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional .env file path for systemd EnvironmentFile (on macOS, only the Google Cloud "
-        "project is taken from it)",
+        "project and the model settings are taken from it)",
     )
 
     svc_sub.add_parser("uninstall", help="Stop, disable, and remove the background service")
@@ -518,12 +577,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    settings = Settings()
+    try:
+        settings = _load_settings(args)
+    except ValueError as exc:  # for example an unknown preset, or a model that fits on no GPU
+        print(f"colab-serve: error: {exc}", file=sys.stderr)
+        return 1
 
     if args.command == "presets":
         return _cmd_presets()
     if args.command == "plan":
-        return _cmd_plan(args, settings)
+        return _cmd_plan(settings)
     if args.command == "check":
         return _cmd_check(settings)
     if args.command == "serve":
