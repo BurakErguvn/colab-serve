@@ -672,7 +672,7 @@ def test_equals_sign_in_the_path_of_python(install, monkeypatch, tmp_path):
     """`env` takes a path with `=` for a variable, so the command line has to really run."""
     python = tmp_path / "a=b$c" / "python"
     python.parent.mkdir()
-    python.write_text('#!/bin/sh\necho "$0" "$COLAB_SERVE_MODEL_ID" "$@"\n')
+    python.write_text('#!/bin/sh\nprintf "%s\\n" "$0 $COLAB_SERVE_MODEL_ID $*"\n')
     python.chmod(0o755)
     monkeypatch.setattr(sys, "executable", str(python))
     monkeypatch.setenv("COLAB_SERVE_MODEL_ID", ODD_NAME)
