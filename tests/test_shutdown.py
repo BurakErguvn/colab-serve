@@ -391,7 +391,8 @@ async def test_reconnecting_request_does_not_delay_shutdown():
     assert b.opened[-1].closed
 
 
-async def test_request_stopping_a_lost_session_is_released_by_shutdown():
+async def test_request_stopping_a_lost_session_is_released_by_shutdown(monkeypatch):
+    monkeypatch.setattr("colab_serve.scheduler.TUNNEL_RETRY_WINDOW_SECONDS", 0)
     b, m = make(shutdown_timeout_seconds=1)
     await (await m.acquire()).release()
     drop_tunnel(m)

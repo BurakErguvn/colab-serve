@@ -594,8 +594,9 @@ async def test_ac16_shutdown_at_every_point_loses_no_session(oenv):
 
 # --------------------------------------------------------------------------- AC-17
 
-async def test_ac17_a_session_left_by_a_broken_tunnel_is_stopped_again(oenv):
+async def test_ac17_a_session_left_by_a_broken_tunnel_is_stopped_again(oenv, monkeypatch):
     """A session whose tunnel broke and whose stop failed is stopped again, not reused."""
+    monkeypatch.setattr("colab_serve.scheduler.TUNNEL_RETRY_WINDOW_SECONDS", 0)
     b, m = oenv.new(orphan_check_seconds=0.03)
     lease = await lease_of(m)
     name = lease.session_name
