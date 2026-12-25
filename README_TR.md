@@ -184,6 +184,16 @@ colab-serve çökerse ya da elektrik kesilirse Colab oturumu açık kalabilir. Y
 
 `nemotron-cascade-3-30b` modelinde düşünme yalnızca açılıp kapatılabilir: `off` dışındaki her düzey `high` sayılır. `muse-glimmer-1.5-30b` modelinde düşünme kapatılamaz: `off`, `low` sayılır.
 
+### Düşünme Sınırı
+
+Düşünme varsayılan olarak **16.384 token** sonra durur; böylece sonsuz bir döngü bütün context'i doldurmak yerine birkaç dakikada biter. Model kısa bir kapanış cümlesi alır ve yanıtını yazar. `max_tokens` değişmez; düşünme ile yanıtın toplamını sınırlamayı sürdürür, bu yüzden düşünme sınırından büyük olmalıdır. `examples/` içindeki dosyalar yanıta 4.096 token bırakır.
+
+- **Tek istek için:** `reasoning_budget` alanına token sayısını yazın. `-1` sınırı kaldırır, `0` düşünmeyi atlar. `max_thinking_tokens`, `thinking_budget_tokens`, `reasoning_budget_tokens` ve `thinking.budget_tokens` adları da çalışır.
+- **Bütün istekler için:** `COLAB_SERVE_DEFAULT_REASONING_BUDGET`; `-1` sınırsız demektir.
+- **Kendi kapanış cümleniz:** `reasoning_budget_message`.
+
+Varsayılan sınır, `grammar` içeren isteklere eklenmez, çünkü llama.cpp ikisini birlikte kullanamıyor. Sınır her düşünme bloğu için ayrı sayılır; yeniden düşünmeye başlayan model yeni bir sınır alır. Temmuz 2026'dan eski llama.cpp sürümleri sınırı yok sayar.
+
 ---
 
 ## Harness Entegrasyonu

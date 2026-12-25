@@ -184,6 +184,16 @@ If colab-serve crashes or the computer loses power, the Colab session may keep r
 
 Thinking of `nemotron-cascade-3-30b` can only be turned on or off: every level except `off` counts as `high`. Thinking of `muse-glimmer-1.5-30b` cannot be turned off: `off` counts as `low`.
 
+### Thinking Limit
+
+Thinking stops after **16,384 tokens** by default, so an endless loop ends after a few minutes instead of filling the whole context. The model then gets a short closing sentence and writes its answer. `max_tokens` is not changed and still limits thinking and answer together, so it has to be larger than the thinking limit. The files in `examples/` leave 4,096 tokens for the answer.
+
+- **For one request:** send `reasoning_budget` with a number of tokens. `-1` removes the limit, `0` skips thinking. The names `max_thinking_tokens`, `thinking_budget_tokens`, `reasoning_budget_tokens` and `thinking.budget_tokens` work as well.
+- **For all requests:** set `COLAB_SERVE_DEFAULT_REASONING_BUDGET`; `-1` means no limit.
+- **Your own closing sentence:** `reasoning_budget_message`.
+
+The default is not added to requests with a `grammar`, because llama.cpp cannot combine the two. The limit counts for each block of thinking, so a model that starts to think again gets a new one. llama.cpp releases from before July 2026 ignore the limit.
+
 ---
 
 ## Harness Configuration

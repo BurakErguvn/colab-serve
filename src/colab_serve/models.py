@@ -7,18 +7,32 @@ import json
 import math
 from typing import Any
 
+from fastapi import HTTPException
+
 from colab_serve.catalog import (
     QWEN4_NON_THINKING_SAMPLING,
     QWEN4_THINKING_SAMPLING,
     THINKING_ANTI_LOOP_SAMPLING,
 )
-from colab_serve.config import Settings
+from colab_serve.config import MAX_REASONING_BUDGET, Settings
 from colab_serve.tier_selector import largest_slot_ctx
 
 DEFAULT_EFFORT_LEVELS: tuple[str, ...] = ("off", "low", "high", "xhigh")
 
 # Room kept free for the reply when choosing a GPU, whatever `max_tokens` the client asks for
 REPLY_RESERVE_TOKENS = 4096
+
+# Names that clients use for the thinking budget; the first one that is given counts.
+# `thinking.budget_tokens` comes after them.
+REASONING_BUDGET_FIELDS = (
+    "reasoning_budget_tokens",
+    "thinking_budget_tokens",
+    "reasoning_budget",
+    "max_thinking_tokens",
+)
+
+# Ends the thinking that a budget cuts off. Without such a sentence, answers can get much worse.
+REASONING_BUDGET_MESSAGE = "\n\nThinking limit reached. I will now give the final answer.\n"
 
 # Re-exported for convenience and tests
 THINKING_SAMPLING_DEFAULTS: dict[str, Any] = dict(QWEN4_THINKING_SAMPLING)
@@ -105,6 +119,28 @@ def resolve_reasoning_effort(payload: dict[str, Any], settings: Settings) -> str
     return default or allowed[-1]
 
 
+def _client_reasoning_budget(payload: dict[str, Any]) -> int | None:
+    """Return the thinking budget that the client asks for, or None.
+
+    An invalid one is refused here: llama-server would silently ignore a string, and other errors
+    would only appear after a GPU was opened.
+    """
+    given = [(name, payload.get(name)) for name in REASONING_BUDGET_FIELDS]
+    thinking = payload.get("thinking")
+    if isinstance(thinking, dict) and thinking.get("type", "enabled") == "enabled":
+        given.append(("thinking.budget_tokens", thinking.get("budget_tokens")))
+
+    name, budget = next((item for item in given if item[1] is not None), ("", None))
+    if budget is None:
+        return None
+    if type(budget) is not int or not -1 <= budget <= MAX_REASONING_BUDGET:  # a bool is an int
+        raise HTTPException(
+            status_code=400,
+            detail=f"{name} must be an integer from -1 (no limit) to {MAX_REASONING_BUDGET}",
+        )
+    return budget
+
+
 def _count_text_chars(obj: Any) -> int:
     if obj is None:
         return 0
@@ -182,6 +218,7 @@ def normalize_chat_payload(
     """Normalize an incoming OpenAI chat completion payload for llama-server.
 
     Returns the upstream payload, the smallest slot context it needs, and the reasoning effort.
+    Raises HTTPException (400) if the thinking budget of the client is invalid.
     """
     upstream = copy.deepcopy(payload)
     estimated_ctx = estimate_required_context(upstream)
@@ -217,6 +254,19 @@ def normalize_chat_payload(
         for key, default_val in defaults.items():
             if key not in upstream or upstream[key] is None:
                 upstream[key] = default_val
+
+    budget = _client_reasoning_budget(upstream)
+    if (
+        budget is None
+        and resolved_effort not in (None, "off")
+        and upstream.get("grammar") is None  # llama-server fails with a grammar and a budget
+        and settings.default_reasoning_budget > 0
+    ):
+        budget = settings.default_reasoning_budget
+    if budget is not None:
+        upstream["reasoning_budget_tokens"] = budget
+        if budget > 0 and upstream.get("reasoning_budget_message") is None:
+            upstream["reasoning_budget_message"] = REASONING_BUDGET_MESSAGE
 
     upstream["model"] = settings.upstream_model_alias
     return upstream, estimated_ctx, resolved_effort

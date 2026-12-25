@@ -11,7 +11,7 @@
           "reasoning": true,
           "input": ["text"],
           "contextWindow": 65536,
-          "maxTokens": 16384
+          "maxTokens": 20480
         },
         {
           "id": "qwen4-35b-a3b:low",
@@ -19,7 +19,7 @@
           "reasoning": true,
           "input": ["text"],
           "contextWindow": 65536,
-          "maxTokens": 16384
+          "maxTokens": 20480
         },
         {
           "id": "qwen4-35b-a3b:xhigh",
@@ -27,7 +27,7 @@
           "reasoning": true,
           "input": ["text"],
           "contextWindow": 65536,
-          "maxTokens": 16384
+          "maxTokens": 20480
         },
         {
           "id": "qwen4-35b-a3b:off",
@@ -35,7 +35,7 @@
           "reasoning": false,
           "input": ["text"],
           "contextWindow": 65536,
-          "maxTokens": 16384
+          "maxTokens": 20480
         }
       ]
     }
