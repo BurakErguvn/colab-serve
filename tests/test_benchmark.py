@@ -1042,6 +1042,32 @@ def test_changed_conditions(bench, monkeypatch):
     assert_nothing_opened(bench)
 
 
+def test_thinking_budget_is_a_condition(bench):
+    """AC-12 and AC-13 of the thinking budget: llama-server does not show it in /slots."""
+    sentence = "\n\nThinking limit reached. I will now give the final answer.\n"
+    budget = {"tokens": 16384, "message": sentence}
+    for thinking, expected in (("high", budget), ("off", None)):
+        conditions, _ = benchmark.make_conditions(QWEN, thinking, bench.part, 1000, [])
+        assert conditions["thinking_budget"] == expected
+        assert conditions["sampling"].keys() == {"temperature", "top_p", "top_k", "presence_penalty"}
+
+    result = bench.run("--tasks", 1)
+    assert result.code == 0, result.output
+    body = bench.fake.requests[0]["body"]
+    assert body["reasoning_budget_tokens"] == 16384
+    assert body["reasoning_budget_message"] == sentence
+    run_file = bench.folder / "run.json"
+    conditions = json.loads(run_file.read_text())
+    assert conditions["thinking_budget"] == budget
+
+    run_file.write_text(json.dumps({**conditions, "thinking_budget": {**budget, "tokens": 8192}}))
+    result = bench.run()
+    assert result.code == 2, result.output
+    assert "thinking_budget: {'tokens': 8192," in result.output
+    assert "-> {'tokens': 16384," in result.output
+    assert len(bench.fake.creates) == 1
+
+
 def test_broken_line_is_an_error(bench):
     """AC-10: only the last line can be the work of a crash."""
     folder = bench.make_run({i: {} for i in "ab"})
@@ -1399,6 +1425,26 @@ def test_what_may_be_compared(bench, different):
     else:
         assert result.code == 2
         assert ("grader" if different == "info" else "tasks") in result.output
+
+
+@pytest.mark.parametrize("tokens", [8192, 16384, None])
+def test_comparison_of_thinking_budgets(bench, tokens):
+    """AC-13 of the thinking budget"""
+    one = bench.make_run({i: {} for i in "ab"})
+    conditions = json.loads((one / "run.json").read_text())
+    budget = tokens and {**conditions["thinking_budget"], "tokens": tokens}
+    (one / "run.json").write_text(json.dumps({**conditions, "thinking_budget": budget}))
+    two = bench.make_run({i: {} for i in "ab"}, preset=NEMOTRON)
+    assert call("grade", one).code == call("grade", two).code == 0
+    result = call("report", one, two)
+    assert result.code == 0, result.output
+    assert f"| Thinking limit | {f'{tokens} tokens' if tokens else 'none'} |" in result.output
+    warning = result.output.partition("Warning: ")[2]
+    if tokens == 16384:
+        assert warning == ""
+    else:
+        assert "thinking_budget" in warning
+        assert str(tokens) in warning and "16384" in warning
 
 
 # --- Parts ------------------------------------------------------------------------------------

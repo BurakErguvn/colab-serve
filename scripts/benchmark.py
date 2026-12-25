@@ -1093,6 +1093,9 @@ def make_conditions(
     sent, _, _ = normalize_chat_payload(request, settings)
     sampling = {k: v for k, v in sent.items() if k not in request}
     del sampling["model"], sampling["chat_template_kwargs"]
+    # Apart from the sampling, because llama-server does not show it in /slots.
+    tokens = sampling.pop("reasoning_budget_tokens", None)
+    message = sampling.pop("reasoning_budget_message", None)
     if not sampling:
         raise Refused(f"The catalog has no sampling settings for {preset} with {thinking}.")
     asked = [[t["id"], t["messages"], t.get("seed", SEED)] for t in tasks]
@@ -1112,6 +1115,7 @@ def make_conditions(
         "gpu": tier.name,
         "thinking": thinking,
         "sampling": sampling,
+        "thinking_budget": None if tokens is None else {"tokens": tokens, "message": message},
         "vm_script": hashlib.sha256(render_bootstrap_script().encode()).hexdigest(),
         "llama_cpp": None,
     }
@@ -1339,6 +1343,7 @@ class Result:
             drop = f"{sum(s.drop for s in sessions):.2f} CU (of the whole account; may lag behind)"
         spent = f"{self.folder.spent_cu():.2f} CU (at least {CU_PER_HOUR} CU per hour)"
         times = sorted(a["at"] for a in answers)
+        budget = c.get("thinking_budget")  # runs from before there was one do not have it
         rows = [
             ("", ""),
             ("Correct", score(sum(map(self.correct, self.answers)), len(answers))),
@@ -1364,6 +1369,7 @@ class Result:
             ("Slots x context", f"{c['slots']} x {c['context'] // c['slots']}"),
             ("llama.cpp", c["llama_cpp"]),
             ("Sampling", ", ".join(f"{k} {v}" for k, v in c["sampling"].items())),
+            ("Thinking limit", f"{budget['tokens']} tokens" if budget else "none"),
             ("Token limit", c["max_tokens"]),
             ("Seed", f"{SEED}, unless a task has its own"),
             ("First and last answer (UTC)", f"{times[0][:16]}, {times[-1][:16]}"),
@@ -1421,6 +1427,9 @@ def compare(first: Result, second: Result) -> str:
     versions = first.conditions["llama_cpp"], second.conditions["llama_cpp"]
     if versions[0] != versions[1]:
         text += f"\n\nWarning: the runs used different llama.cpp versions, {' and '.join(versions)}."
+    budgets = [result.conditions.get("thinking_budget") for result in (first, second)]
+    if budgets[0] != budgets[1]:
+        text += f"\n\nWarning: the runs differ in thinking_budget: {budgets[0]} and {budgets[1]}."
     return text
 
 

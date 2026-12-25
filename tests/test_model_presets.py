@@ -190,7 +190,7 @@ PENALTY = {
     ],
 )
 def test_sampling_of_the_new_models(settings, fields, expected):
-    upstream = sent(Settings(**settings), **fields)
+    upstream = sent(Settings(**settings, default_reasoning_budget=-1), **fields)
     for name in ("model", "messages", "reasoning_effort", "chat_template_kwargs"):
         del upstream[name]
     assert upstream == expected

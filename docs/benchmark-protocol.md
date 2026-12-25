@@ -12,6 +12,7 @@ There are five parts: coding ([#32](https://github.com/BurakErguvn/colab-serve/i
 | Seed (31, unless a task sets its own) | Number of slots and context per slot |
 | Token limit of the part | Sampling, as the authors recommend |
 | GPU type: L4 | Thinking level |
+| Thinking limit: 16,384 tokens, the default of colab-serve | |
 | English prompts | |
 
 - **The repetition penalty is off.** It damages code ([#24](https://github.com/BurakErguvn/colab-serve/issues/24)).
@@ -25,7 +26,8 @@ There are five parts: coding ([#32](https://github.com/BurakErguvn/colab-serve/i
 
 - **One answer per task.** No answer is asked for again because of its content, not even an empty or broken one.
 - **Only an answer that was cut off is asked for again**, for example because the GPU was lost. It is not saved. A task that is cut off three times is given up and reported as "could not be answered".
-- **The token limit includes thinking.** An answer that reaches it counts as wrong, and the number of such answers is reported.
+- **Thinking stops at its own limit** of 16,384 tokens; the model gets a short closing sentence and then answers. This is not an error. A run keeps the thinking limit with which it started, and `report` warns if two runs used different ones.
+- **The token limit of the part includes thinking.** An answer that reaches it counts as wrong, and the number of such answers is reported.
 - The prompt and the limit together fit into a slot of 64K tokens.
 
 ## Grading and statistics

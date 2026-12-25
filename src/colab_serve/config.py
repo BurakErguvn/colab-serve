@@ -13,6 +13,9 @@ from colab_serve.catalog import ModelProfile, resolve_model_profile
 
 ReasoningEffort = Literal["off", "low", "medium", "high", "xhigh"]
 
+# llama-server reads a thinking budget as a 32-bit integer.
+MAX_REASONING_BUDGET = 2**31 - 1
+
 # The settings that choose the model and how it is served. The preset supplies those that are given
 # neither as a flag, nor in the environment, nor in `.env`.
 MODEL_FIELDS = (
@@ -45,6 +48,16 @@ def check_llama_cpp_version(value: str | None) -> str | None:
             "Leave it unset for the newest release."
         )
     return version or None
+
+
+def check_default_reasoning_budget(value: int) -> int:
+    """Refuse 0: it could be meant as "no limit" or as "no thinking"."""
+    if value == 0:
+        raise ValueError(
+            "COLAB_SERVE_DEFAULT_REASONING_BUDGET has to be -1 (no limit) or at least 1. "
+            "To turn thinking off, set COLAB_SERVE_DEFAULT_REASONING_EFFORT=off."
+        )
+    return value
 
 
 class GPUTierConfig(BaseModel):
@@ -125,6 +138,11 @@ class Settings(BaseSettings):
     enable_anti_loop: bool = False
     enable_engram_offload: bool = True
     default_reasoning_effort: ReasoningEffort = "high"
+    # Tokens after which thinking ends and the answer begins, for requests that set no budget of
+    # their own. It stops endless thinking loops. -1: no limit.
+    default_reasoning_budget: Annotated[int, AfterValidator(check_default_reasoning_budget)] = (
+        Field(default=16384, ge=-1, le=MAX_REASONING_BUDGET)
+    )
     default_context_per_agent: int = 65536
     upstream_model_alias: str = "Qwen4-35B-A3B"
 
