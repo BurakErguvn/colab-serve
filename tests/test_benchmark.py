@@ -846,6 +846,35 @@ def test_close_command_ends_a_run(bench, moment):
     assert len(bench.fake.creates) == 2
 
 
+@pytest.mark.parametrize("moment", ["before the session", "before the request"])
+def test_close_command_just_before_a_gpu(bench, monkeypatch, moment):
+    """AC-28: `close` comes between two looks at the clock."""
+    folder = benchmark.Folder(bench.folder)
+    read_balance, say = benchmark.read_balance, benchmark.say
+
+    async def read_balance_and_close(backend: Any) -> float | None:
+        folder.event("close")
+        return await read_balance(backend)
+
+    def say_and_close(message: str) -> None:
+        say(message)
+        if message.startswith("Requesting"):
+            folder.event("close")
+
+    monkeypatch.setattr(benchmark, "CLOCK_SECONDS", PATIENCE)
+    if moment == "before the session":
+        monkeypatch.setattr(benchmark, "read_balance", read_balance_and_close)
+    else:
+        monkeypatch.setattr(benchmark, "say", say_and_close)
+    result = bench.run()
+    assert result.code == 1 and "`close`" in result.output
+    assert bench.fake.creates == []
+    if moment == "before the session":
+        assert_nothing_opened(bench)
+        assert bench.events("session") == []
+    assert_all_closed(bench)
+
+
 def test_session_that_is_checked_late(bench):
     """AC-3: a GPU that is still open counts in full, and one that has closed up to its limit."""
     bench.make_run({i: {} for i in "abcde"}, gpu_minutes=0)
@@ -876,6 +905,27 @@ def test_vm_that_appears_after_closing(bench, command):
     assert bench.fake.leaked == [] and bench.fake.timers == []
     minutes = benchmark.Folder(bench.folder).sessions()["s2"].minutes
     assert minutes == pytest.approx(10, abs=0.5)
+
+
+@pytest.mark.parametrize("age, minutes, spent", [(10, 10, 3.0), (50, 50, 2.5)])
+def test_vm_that_appears_and_cannot_be_closed(bench, age, minutes, spent):
+    """K2, K3 and K10: the session counts as open again, for as long as its GPU was seen."""
+    bench.make_run({i: {} for i in "abcde"}, gpu_minutes=0)
+    vm = bench.add_session("s2", age=age, limit=40, closed=1, balances=[100])
+    bench.fake.add_vm(vm)
+    bench.fake.set(linger="", balance="97")
+    assert call("close", bench.folder).code == 3
+    folder = benchmark.Folder(bench.folder)
+    assert folder.unclosed() == ["s2"]
+    assert folder.sessions()["s2"].spent_minutes == pytest.approx(minutes, abs=0.5)
+    assert call("grade", bench.folder).code == 2
+
+    bench.fake.remove("linger", f"server/{vm}")  # the deletion happens after all
+    assert call("close", bench.folder).code == 0
+    assert_all_closed(bench)
+    assert folder.sessions()["s2"].minutes == pytest.approx(minutes, abs=0.5)
+    assert folder.spent_cu() == pytest.approx(spent, abs=0.03)
+    assert call("grade", bench.folder).code == 0
 
 
 def test_finished_run_without_the_list_of_the_account(bench):

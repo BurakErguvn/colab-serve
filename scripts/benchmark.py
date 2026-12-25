@@ -207,6 +207,7 @@ class Session:
     started: float = 0.0
     limit: float = 0.0  # M, in minutes
     minutes: float | None = None  # how long the GPU was open; None until it is closed
+    seen: float = 0.0  # after how many minutes a check found it open and could not close it
     balances: list[float] = field(default_factory=list)
     commit: str | None = None
 
@@ -215,7 +216,7 @@ class Session:
         """How long the GPU counts as open: while nobody has checked, until now or the limit."""
         if self.minutes is not None:
             return self.minutes
-        return max(0.0, min((now() - self.started) / 60, self.limit))
+        return max(self.seen, min((now() - self.started) / 60, self.limit))
 
     @property
     def drop(self) -> float:
@@ -322,8 +323,10 @@ class Folder:
                     session.limit, session.commit = event["limit_minutes"], event["commit"]
                 case "balance":
                     session.balances.append(event["cu"])
+                case "open":  # even if it was recorded as closed before
+                    session.minutes, session.seen = None, event["minutes"]
                 case "closed":
-                    session.minutes = max(session.minutes or 0.0, event["minutes"])
+                    session.minutes = max(session.minutes or 0.0, session.seen, event["minutes"])
         return found
 
     def unclosed(self) -> list[str]:
@@ -532,7 +535,10 @@ async def close_session(folder: Folder, name: str, *, refused: bool = False) -> 
             gone = not still_open
             if gone and not may_appear():
                 break
+        minutes = max(0.0, now() - session.started) / 60
         if not gone:
+            if was_open:
+                folder.event("open", session=name, minutes=round(minutes, 3))
             say(
                 f"Could not confirm that the GPU is closed{problem}. Name of the VM: "
                 f"{', '.join(sorted(known)) or vm_prefix(name) + '...'}. Close it at {COLAB_URL}, "
@@ -541,7 +547,6 @@ async def close_session(folder: Folder, name: str, *, refused: bool = False) -> 
             return False
 
         if session.minutes is None or was_open:
-            minutes = max(0.0, now() - session.started) / 60
             # If it was closed already, that was at the limit at the latest. After that, the
             # balance may have fallen because of other work.
             late = not was_open and minutes > session.limit
@@ -746,6 +751,7 @@ class Runner:
         balance = await read_balance(make_backend(self.folder, self.name))
 
         # No `await` from here to the `try`: a stop signal cannot get in between.
+        self.check_close_command()
         self.limit = self.minutes_left()
         if self.limit < MIN_SESSION_MINUTES:
             raise Stopped(f"Less than {MIN_SESSION_MINUTES:g} minutes are left of the limit.")
@@ -891,6 +897,7 @@ class Runner:
             await asyncio.sleep(0.1)
 
         say(f"Requesting an {GPU}; this takes about 4 minutes.")
+        self.check_close_command()
         try:
             response = await self.service.post("/admin/prewarm", json={}, timeout=None)
         except httpx.HTTPError as exc:
