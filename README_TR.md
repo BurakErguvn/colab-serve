@@ -234,10 +234,39 @@ uv run colab-serve stop --force-colab
 
 | Uç | Metod | Açıklama |
 | :--- | :---: | :--- |
-| `/health` | `GET` | Hafif proxy ve oturum durumu |
+| `/health` | `GET` | Hafif proxy ve oturum durumu, ayrıca [açılışın hangi aşamada olduğu](#açılışı-izleme). API anahtarı istemez |
 | `/admin/status` | `GET` | Aktif GPU, VRAM, slotlar, llama.cpp sürümü, soğuk başlatma süreleri ve CU geçmişi |
 | `/admin/prewarm` | `POST` | İlk istekten önce GPU açar, örneğin `{"agents": 8, "context": 65536}`. `agents`, L4'ün slotlarından çoksa önce daha büyük GPU istenir. Çalışan GPU olduğu gibi kalır |
 | `/admin/shutdown` | `POST` | Aktif Colab VM'ini anında kapat |
+
+### Açılışı İzleme
+
+GPU açılırken `/health`, `/admin/status` ve `colab-serve status` çıktısında `startup_phase` alanı bulunur. Diğer zamanlarda değeri `null`'dır.
+
+```json
+"startup_phase": {
+  "phase": "downloading_model",
+  "phase_seconds": 41.2,
+  "total_seconds": 95.0,
+  "tier": "A100",
+  "unavailable_tiers": ["L4"]
+}
+```
+
+`unavailable_tiers`, bu açılışta Colab'ın vermediği GPU'ları listeler. `phase_seconds` olağan süreyi çok aştıysa açılış büyük olasılıkla takılmıştır:
+
+| `phase` | Ne oluyor | Olağan süre |
+| :--- | :--- | :--- |
+| `checking_sessions` | Önceki çalıştırmadan kalan oturum aranıyor | kısa |
+| `allocating_vm` | Colab'dan GPU isteniyor | sonraki aşamayla birlikte yaklaşık 40 sn; GPU başına en çok 3 dakika |
+| `connecting_vm` | Kurulum betiği yüklenip başlatılıyor | yukarıda |
+| `installing_llama_cpp` | llama.cpp kuruluyor | 10 sn |
+| `downloading_model` | Model indiriliyor | 45–95 sn |
+| `loading_model` | Model GPU belleğine yükleniyor | 10–35 sn |
+| `opening_tunnel` | SSH tüneli kuruluyor, gerekirse yeniden deneniyor | 5–20 sn; yeniden denemelerle en çok 2 dakika |
+| `cleaning_up` | Kullanılmayacak makine durduruluyor | kısa |
+
+Süreler 15–20 GB'lık modellerle yapılan birkaç açılıştan alındı. Büyük modellerde uzar.
 
 ### GPU Açılırken Akış
 
