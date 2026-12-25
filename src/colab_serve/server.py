@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Awaitable, Callable
 
@@ -32,7 +33,8 @@ from colab_serve.tier_selector import largest_slot_ctx
 logger = logging.getLogger(__name__)
 
 _KEEPALIVE = b": keepalive\n\n"
-_EVENT_ENDS = (b"\n\n", b"\r\n\r\n")
+_EVENT_END = re.compile(rb"\n\n|\r\n\r\n")
+_MAX_EVENT_BYTES = 1 << 20  # a longer event is neither [DONE] nor an error
 
 
 class PrewarmRequest(BaseModel):
@@ -50,8 +52,56 @@ async def _next_item(output: asyncio.Queue[Any], deadline: float | None) -> Any:
         return await output.get()
 
 
+def _is_event_stream(response: httpx.Response) -> bool:
+    content_type = response.headers.get("content-type", "text/event-stream")
+    return content_type.split(";")[0].strip().lower() == "text/event-stream"
+
+
+def _ends_answer(event: bytes | bytearray) -> bool:
+    """Whether an event is `[DONE]` or an error. The text of an answer may contain either."""
+    if b"[DONE]" not in event and b'"error"' not in event:
+        return False  # nearly every event, so do not parse it
+    lines = [line[5:] for line in event.splitlines() if line.startswith(b"data:")]
+    data = b"\n".join(line.removeprefix(b" ") for line in lines)
+    if data == b"[DONE]":
+        return True
+    try:
+        return bool(json.loads(data)["error"])
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return False
+
+
+class _EventTracker:
+    """Follows the events of a stream whose chunks may begin and end anywhere."""
+
+    def __init__(self) -> None:
+        self.between_events = True
+        self.answer_ended = False  # by [DONE] or by an error event of the upstream
+        self._tail = b""
+        self._partial = bytearray()  # the event that is not complete yet
+
+    def feed(self, chunk: bytes) -> None:
+        self._tail = (self._tail + chunk[-4:])[-4:]
+        self.between_events = self._tail.endswith((b"\n\n", b"\r\n\r\n"))
+        if self.answer_ended:
+            return
+
+        partial = self._partial
+        begin, position = 0, max(len(partial) - 3, 0)  # an event end may be split
+        partial += chunk
+        while end := _EVENT_END.search(partial, position):
+            if _ends_answer(partial[begin : end.start()]):
+                self.answer_ended = True
+                partial.clear()
+                return
+            begin = position = end.end()
+        del partial[:begin]
+        if len(partial) > _MAX_EVENT_BYTES:
+            partial[:-3] = b"data: x"  # whatever follows, this is neither [DONE] nor JSON
+
+
 def _error_event(relay: asyncio.Task[Response | None]) -> bytes:
-    """Describe why a relay task got no answer, for a client that already has a status of 200.
+    """Describe why a relay task failed, for a client that already has a status of 200.
 
     Some clients decide by the numeric `code` whether to retry, others by the status code at
     the start of `message`.
@@ -98,7 +148,7 @@ class _RelayResponse(StreamingResponse):
         self._cancel_relay = cancel_relay
         self._output = output
         self._keepalive_seconds = keepalive_seconds
-        self._answered = answer is not None
+        self._answer = answer
         super().__init__(
             self._body(),
             status_code=answer.status_code if answer is not None else 200,
@@ -123,30 +173,38 @@ class _RelayResponse(StreamingResponse):
         return asyncio.get_running_loop().time() + self._keepalive_seconds
 
     async def _body(self) -> AsyncIterator[bytes]:
-        if not self._answered:
+        if self._answer is None:
             yield _KEEPALIVE
         deadline = self._deadline()
-        tail = b""  # an event may end across two chunks
+        events = _EventTracker()
         while True:
             try:
                 item = await _next_item(self._output, deadline)
             except TimeoutError:
-                if not tail or tail.endswith(_EVENT_ENDS):
+                if events.between_events:
                     yield _KEEPALIVE
             except asyncio.QueueShutDown:
                 break
             else:
                 if isinstance(item, httpx.Response):
-                    self._answered = True
+                    self._answer = item
                     continue  # nothing was sent, so the deadline stays
                 yield item
-                tail = (tail + item)[-4:]
+                events.feed(item)
             deadline = self._deadline()
 
-        if self._answered:
-            self._relay.result()  # raises if the relay failed unexpectedly
-        else:
-            yield _error_event(self._relay)
+        if self._answer is not None:
+            exc = self._relay.exception()
+            if exc is None:
+                return
+            if not _is_event_stream(self._answer):
+                if isinstance(exc, HTTPException):
+                    return  # the connection was lost, but an event would not fit in here
+                raise exc
+            if events.answer_ended:
+                return
+        # Without the blank line, the client would read the error as a part of a cut event.
+        yield (b"" if events.between_events else b"\n\n") + _error_event(self._relay)
 
 
 def create_app(
@@ -247,7 +305,7 @@ def create_app(
     ) -> Response | None:
         """Put the upstream response and all its chunks into `output`.
 
-        An upstream error is returned instead.
+        An upstream error is returned instead. Raises HTTPException if the connection is lost.
         """
         try:
             upstream_request = http_client.build_request(
@@ -272,8 +330,15 @@ def create_app(
                 async for chunk in upstream_resp.aiter_bytes():
                     if chunk:
                         await output.put(chunk)
-            except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
-                logger.warning("Upstream stream closed prematurely: %s", exc)
+            except httpx.HTTPError as exc:
+                logger.warning("Upstream stream closed prematurely: %r", exc)
+                # Without a cause, because _with_lease() decides by it whether to resend, and
+                # llama-server has this request already.
+                raise HTTPException(
+                    status_code=502,
+                    detail="Upstream stream error: the connection to the model was lost "
+                    "before the answer was complete",
+                ) from None
             return None
         finally:
             await upstream_resp.aclose()

@@ -79,6 +79,7 @@ Measured on 2026-12-24. L4 (23,034 MiB VRAM), llama.cpp b13688, `q8_0` KV cache,
 - With a prompt of 14-16K tokens, the first token arrived after 5.9 s (`IQ4_XS`) and 7.2 s (`Q4_K_S`).
 - Two prompts of about 60K tokens at the same time ran without an error on `IQ4_XS`. The first token arrived after 29 s and 55 s. Whether the answers were correct was not recorded.
 - One simple tool call worked.
+- Through colab-serve (2026-12-25, llama.cpp b13710): 85 tok/s for one request and 34 tok/s for each of four, 153 s from the request to the first token on a cold start, and three tool calls at the same time, each with a second turn that used the result.
 
 [Limits of these measurements](#limits-of-the-nemotron-and-muse-measurements)
 
@@ -94,13 +95,15 @@ Measured in the same session, with the same settings and [Meta's `INT4-Q4_K` fil
 - The preset uses the first row. colab-serve does not support draft models yet.
 - With a prompt of 14-16K tokens, the first token arrived after 18 s.
 - Two prompts of about 60K tokens at the same time ran without an error, without the draft model. The first token arrived after 97 s and 172 s. Whether the answers were correct was not recorded.
+- Through colab-serve (2026-12-25, llama.cpp b13710): 14 tok/s for each of four requests, and 121 s from the request to the first token on a cold start. Three tool calls at the same time worked, each with a second turn that used the result, but at only about 8 tok/s per request. These answers were short, and the reason is not known.
 - One simple tool call worked. There is an open llama.cpp issue about broken tool calls of this model in long sessions: [ggml-org/llama.cpp#35250](https://github.com/ggml-org/llama.cpp/issues/35250).
 
 ### Limits of the Nemotron and Muse measurements
 
-- The requests went directly to `llama-server`. Starting these models through colab-serve has not been tested yet.
+- The numbers in the tables come from requests sent directly to `llama-server`. The runs through colab-serve were short, one per model.
 - Answer quality has not been measured, and neither has A100 or G4.
-- For Muse, the thinking levels `medium` and `high` (the default of the preset) have not been tested live.
+- For Muse, all four thinking levels were tried through colab-serve on two easy puzzles. `low` thought the least and `medium` more; `high` and `xhigh` thought the most, with no clear difference between the two.
+- Long agent sessions have not been tested.
 
 ## Adding a result
 

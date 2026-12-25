@@ -231,7 +231,9 @@ uv run colab-serve stop --force-colab
 
 Starting a GPU takes minutes. With `"stream": true`, the client gets an SSE comment (`: keepalive`) after every 10 seconds of silence, so the connection does not time out. SSE clients ignore it.
 
-The first comment starts the response with status 200. If no GPU can be allocated after that, the error arrives inside the stream as `data: {"error": {"message": "503 ...", "code": 503, ...}}`. The OpenAI libraries raise `APIError` for it while you read the stream and do not retry, so scripts should catch it there. Set `COLAB_SERVE_SSE_KEEPALIVE_SECONDS=0` to turn the comments off and always get a normal HTTP status.
+The first comment starts the response with status 200. If no GPU can be allocated after that, the error arrives inside the stream as `data: {"error": {"message": "503 ...", "code": 503, ...}}`. The OpenAI libraries raise `APIError` for it while you read the stream and do not retry, so scripts should catch it there. Set `COLAB_SERVE_SSE_KEEPALIVE_SECONDS=0` to turn the comments off; errors that occur before the answer starts then always have a normal HTTP status.
+
+If the connection to the GPU is lost in the middle of an answer, the stream ends with the same kind of error event, with code `502`. The part that you have received is incomplete. colab-serve does not send the request again, but some clients do this by themselves.
 
 ### When a Client Disconnects
 
