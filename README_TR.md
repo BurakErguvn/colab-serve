@@ -200,6 +200,8 @@ Varsayılan sınır, `grammar` içeren isteklere eklenmez, çünkü llama.cpp ik
 
 - **OpenCode:** [`examples/opencode.json`](examples/opencode.json) dosyasını OpenCode yapılandırmanıza ekleyin.
 - **Pi:** [`examples/pi-models.json`](examples/pi-models.json) dosyasını Pi model yapılandırmanıza ekleyin.
+- **Claude Code:** [`examples/claude-code.md`](examples/claude-code.md) dosyasındaki gibi başlatın (İngilizce). `/v1/messages` ucunu kullanır.
+- **Codex CLI:** [`examples/codex.toml`](examples/codex.toml) dosyasını Codex yapılandırmanıza ekleyin. `/v1/responses` ucunu kullanır.
 - **Doğrudan `curl` testi:**
 
 ```bash
@@ -244,6 +246,15 @@ GPU'nun açılması dakikalar sürer. `"stream": true` ile gelen istekte, her 10
 İlk yorum yanıtı 200 koduyla başlatır. Bundan sonra GPU alınamazsa hata akışın içinde gelir: `data: {"error": {"message": "503 ...", "code": 503, ...}}`. OpenAI kütüphaneleri bu durumda akış okunurken `APIError` atar ve yeniden denemez; betikler hatayı orada yakalamalıdır. `COLAB_SERVE_SSE_KEEPALIVE_SECONDS=0` yorumları kapatır; o zaman yanıt başlamadan önceki hatalar her zaman normal HTTP koduyla gelir.
 
 GPU bağlantısı yanıtın ortasında koparsa akış aynı türde, `502` kodlu bir hata olayıyla biter. O ana kadar gelen bölüm eksiktir. colab-serve isteği yeniden göndermez, ama bazı istemciler bunu kendiliğinden yapar.
+
+`/v1/messages` ve `/v1/responses` aynı işi kendi istemcilerinin anladığı biçimde yapar:
+
+| | `/v1/messages` | `/v1/responses` |
+| :--- | :--- | :--- |
+| Her 10 saniyelik sessizlikte | `event: ping` | `event: keepalive` |
+| Akış içindeki hata | `event: error` | `event: response.failed` |
+
+İkisini de `llama-server` kendisi yanıtlar; bunun için 2026-10-31 ya da sonrasından bir llama.cpp sürümü gerekir. `COLAB_SERVE_API_KEY` ayarlıysa bütün uçlar anahtarı `Authorization: Bearer` ya da `x-api-key` olarak kabul eder. Token sayma ucu (`/v1/messages/count_tokens`) yoktur, çünkü saymak için GPU açmak gerekirdi.
 
 ### İstemci Bağlantıyı Kapatınca
 

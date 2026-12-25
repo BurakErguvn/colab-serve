@@ -200,6 +200,8 @@ The default is not added to requests with a `grammar`, because llama.cpp cannot 
 
 - **OpenCode:** Copy [`examples/opencode.json`](examples/opencode.json) into your OpenCode config.
 - **Pi:** Copy [`examples/pi-models.json`](examples/pi-models.json) into your Pi models config.
+- **Claude Code:** Start it as shown in [`examples/claude-code.md`](examples/claude-code.md). It uses `/v1/messages`.
+- **Codex CLI:** Copy [`examples/codex.toml`](examples/codex.toml) into your Codex config. It uses `/v1/responses`.
 - **Any OpenAI SDK / curl:**
 
 ```bash
@@ -244,6 +246,15 @@ Starting a GPU takes minutes. With `"stream": true`, the client gets an SSE comm
 The first comment starts the response with status 200. If no GPU can be allocated after that, the error arrives inside the stream as `data: {"error": {"message": "503 ...", "code": 503, ...}}`. The OpenAI libraries raise `APIError` for it while you read the stream and do not retry, so scripts should catch it there. Set `COLAB_SERVE_SSE_KEEPALIVE_SECONDS=0` to turn the comments off; errors that occur before the answer starts then always have a normal HTTP status.
 
 If the connection to the GPU is lost in the middle of an answer, the stream ends with the same kind of error event, with code `502`. The part that you have received is incomplete. colab-serve does not send the request again, but some clients do this by themselves.
+
+`/v1/messages` and `/v1/responses` do the same in the form that their clients understand:
+
+| | `/v1/messages` | `/v1/responses` |
+| :--- | :--- | :--- |
+| Every 10 seconds of silence | `event: ping` | `event: keepalive` |
+| Error inside the stream | `event: error` | `event: response.failed` |
+
+Both are answered by `llama-server` itself, which needs a llama.cpp release from 2026-10-31 or later. If you have set `COLAB_SERVE_API_KEY`, every endpoint accepts it as `Authorization: Bearer` or `x-api-key`. Counting tokens (`/v1/messages/count_tokens`) is not offered, because it would start a GPU.
 
 ### When a Client Disconnects
 

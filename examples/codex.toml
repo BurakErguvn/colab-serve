@@ -1,0 +1,19 @@
+# Codex CLI with colab-serve: add this to ~/.codex/config.toml.
+# Codex speaks the OpenAI Responses API, which colab-serve offers at /v1/responses.
+#
+# These lines choose the model for every start of Codex. They have to stand above the first [section].
+model = "qwen4-35b-a3b"
+model_provider = "colab-serve"
+model_context_window = 65536
+
+[model_providers.colab-serve]
+name = "colab-serve"
+base_url = "http://127.0.0.1:8000/v1"
+wire_api = "responses"
+# By default, Codex repeats a failed request many times, and each one can ask Colab for a GPU again.
+request_max_retries = 0
+stream_max_retries = 1
+# Only if you have set COLAB_SERVE_API_KEY: the name of a variable that contains the key.
+# env_key = "COLAB_SERVE_API_KEY"
+
+# llama.cpp ignores the tools of MCP servers and the web search of Codex.

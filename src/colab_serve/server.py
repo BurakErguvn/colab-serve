@@ -1,4 +1,4 @@
-"""FastAPI OpenAI-compatible proxy server backed by ColabRuntimeManager."""
+"""FastAPI proxy server for OpenAI and Anthropic clients, backed by ColabRuntimeManager."""
 
 from __future__ import annotations
 
@@ -25,6 +25,8 @@ from colab_serve.models import (
     build_public_models,
     normalize_chat_payload,
     normalize_completion_payload,
+    normalize_messages_payload,
+    normalize_responses_payload,
     too_long_error,
 )
 from colab_serve.scheduler import ActiveLease, ColabRuntimeManager
@@ -32,9 +34,8 @@ from colab_serve.tier_selector import largest_slot_ctx
 
 logger = logging.getLogger(__name__)
 
-_KEEPALIVE = b": keepalive\n\n"
 _EVENT_END = re.compile(rb"\n\n|\r\n\r\n")
-_MAX_EVENT_BYTES = 1 << 20  # a longer event is neither [DONE] nor an error
+_MAX_EVENT_BYTES = 1 << 20  # of a longer event, only the first line counts
 
 
 class PrewarmRequest(BaseModel):
@@ -57,26 +58,39 @@ def _is_event_stream(response: httpx.Response) -> bool:
     return content_type.split(";")[0].strip().lower() == "text/event-stream"
 
 
-def _ends_answer(event: bytes | bytearray) -> bool:
-    """Whether an event is `[DONE]` or an error. The text of an answer may contain either."""
-    if b"[DONE]" not in event and b'"error"' not in event:
-        return False  # nearly every event, so do not parse it
-    lines = [line[5:] for line in event.splitlines() if line.startswith(b"data:")]
-    data = b"\n".join(line.removeprefix(b" ") for line in lines)
-    if data == b"[DONE]":
-        return True
+def _event_field(event: bytes | bytearray, name: bytes) -> list[bytes | bytearray]:
+    """Return the values of all lines `name: value` of an event."""
+    prefix = name + b":"
+    lines = [line for line in event.splitlines() if line.startswith(prefix)]
+    return [line.removeprefix(prefix).removeprefix(b" ") for line in lines]
+
+
+def _event_error(data: bytes) -> Any:
+    """Return the error in the data of an event, or None."""
     try:
-        return bool(json.loads(data)["error"])
+        return json.loads(data)["error"] or None
     except (ValueError, KeyError, TypeError, RecursionError):
-        return False
+        return None
+
+
+def _named_event(data: dict[str, Any]) -> bytes:
+    return f"event: {data['type']}\ndata: {json.dumps(data)}\n\n".encode("utf-8")
 
 
 class _EventTracker:
-    """Follows the events of a stream whose chunks may begin and end anywhere."""
+    """Follows the events of a stream whose chunks may begin and end anywhere.
+
+    It also holds all that differs between the protocols. This class is for the chat and legacy
+    completions; the subclasses are for the other endpoints.
+    """
+
+    keepalive = b": keepalive\n\n"
 
     def __init__(self) -> None:
         self.between_events = True
-        self.answer_ended = False  # by [DONE] or by an error event of the upstream
+        self.answer_ended = False  # nothing may follow
+        # An error in the stream that clients do not understand, so it must be sent once more
+        self.unread_error: dict[str, Any] | None = None
         self._tail = b""
         self._partial = bytearray()  # the event that is not complete yet
 
@@ -90,17 +104,75 @@ class _EventTracker:
         begin, position = 0, max(len(partial) - 3, 0)  # an event end may be split
         partial += chunk
         while end := _EVENT_END.search(partial, position):
-            if _ends_answer(partial[begin : end.start()]):
+            if self._ends_answer(partial[begin : end.start()]):
                 self.answer_ended = True
                 partial.clear()
                 return
             begin = position = end.end()
         del partial[:begin]
         if len(partial) > _MAX_EVENT_BYTES:
-            partial[:-3] = b"data: x"  # whatever follows, this is neither [DONE] nor JSON
+            # The first line may name the event. Whatever follows, this is not [DONE] or JSON.
+            partial[:-3] = partial[:100].split(b"\n")[0] + b"\ndata: x"
+
+    def _ends_answer(self, event: bytes | bytearray) -> bool:
+        """Whether an event is `[DONE]` or an error. The text of an answer may contain either."""
+        if b"[DONE]" not in event and b'"error"' not in event:
+            return False  # nearly every event, so do not parse it
+        data = b"\n".join(_event_field(event, b"data"))
+        return data == b"[DONE]" or _event_error(data) is not None
+
+    def error_event(self, error: dict[str, Any]) -> bytes:
+        return b"data: " + json.dumps({"error": error}).encode("utf-8") + b"\n\n"
 
 
-def _error_event(relay: asyncio.Task[Response | None]) -> bytes:
+class _MessagesTracker(_EventTracker):
+    """For /v1/messages. Its clients send a request again after most types of error."""
+
+    keepalive = _named_event({"type": "ping"})
+
+    def _ends_answer(self, event: bytes | bytearray) -> bool:
+        return _event_field(event, b"event")[-1:] in ([b"message_stop"], [b"error"])
+
+    def error_event(self, error: dict[str, Any]) -> bytes:
+        kind = "api_error" if error.get("code") == 502 else "invalid_request_error"
+        return _named_event(
+            {"type": "error", "error": {"type": kind, "message": error["message"]}}
+        )
+
+
+class _ResponsesTracker(_EventTracker):
+    """For /v1/responses. Codex needs real events: a comment does not reset its idle timeout.
+
+    It sends a request again after every error code that it does not know, and it cannot read the
+    error event of llama-server, which has no name.
+    """
+
+    keepalive = _named_event({"type": "keepalive"})
+
+    def _ends_answer(self, event: bytes | bytearray) -> bool:
+        name = b"".join(_event_field(event, b"event")[-1:])
+        if not name and b'"error"' in event:
+            error = _event_error(b"\n".join(_event_field(event, b"data")))
+            if error is not None:
+                fields = error if isinstance(error, dict) else {}
+                code, message = fields.get("code"), fields.get("message")
+                status = code if type(code) is int else 500  # a bool is an int
+                text = message if isinstance(message, str) else "Upstream error"
+                self.unread_error = {"message": f"{status} {text}"}
+        return name in (b"response.completed", b"response.incomplete", b"response.failed")
+
+    def error_event(self, error: dict[str, Any]) -> bytes:
+        code = "server_error" if error.get("code") == 502 else "invalid_prompt"
+        response = {
+            "id": "resp_error",
+            "object": "response",
+            "status": "failed",
+            "error": {"code": code, "message": error["message"]},
+        }
+        return _named_event({"type": "response.failed", "response": response})
+
+
+def _describe_failure(relay: asyncio.Task[Response | None]) -> dict[str, Any]:
     """Describe why a relay task failed, for a client that already has a status of 200.
 
     Some clients decide by the numeric `code` whether to retry, others by the status code at
@@ -126,12 +198,11 @@ def _error_event(relay: asyncio.Task[Response | None]) -> bytes:
     error["message"] = f"{status} {message}"
     error.setdefault("type", "unavailable_error" if exc and status == 503 else "server_error")
     error["code"] = status
-    logger.warning("Request failed after its stream had started: %r", error["message"])
-    return b"data: " + json.dumps({"error": error}).encode("utf-8") + b"\n\n"
+    return error
 
 
 class _RelayResponse(StreamingResponse):
-    """Streams what a relay task puts out, with keepalive comments while there is nothing.
+    """Streams what a relay task puts out, with keepalives while there is nothing.
 
     `answer` is the upstream response, or None if the client must not wait for it any longer.
     """
@@ -143,12 +214,14 @@ class _RelayResponse(StreamingResponse):
         output: asyncio.Queue[Any],
         keepalive_seconds: float,
         answer: httpx.Response | None,
+        events: _EventTracker,
     ) -> None:
         self._relay = relay
         self._cancel_relay = cancel_relay
         self._output = output
         self._keepalive_seconds = keepalive_seconds
         self._answer = answer
+        self._events = events
         super().__init__(
             self._body(),
             status_code=answer.status_code if answer is not None else 200,
@@ -173,16 +246,16 @@ class _RelayResponse(StreamingResponse):
         return asyncio.get_running_loop().time() + self._keepalive_seconds
 
     async def _body(self) -> AsyncIterator[bytes]:
+        events = self._events
         if self._answer is None:
-            yield _KEEPALIVE
+            yield events.keepalive
         deadline = self._deadline()
-        events = _EventTracker()
         while True:
             try:
                 item = await _next_item(self._output, deadline)
             except TimeoutError:
                 if events.between_events:
-                    yield _KEEPALIVE
+                    yield events.keepalive
             except asyncio.QueueShutDown:
                 break
             else:
@@ -195,16 +268,18 @@ class _RelayResponse(StreamingResponse):
 
         if self._answer is not None:
             exc = self._relay.exception()
-            if exc is None:
+            if exc is None and events.unread_error is None:
                 return
             if not _is_event_stream(self._answer):
-                if isinstance(exc, HTTPException):
+                if exc is None or isinstance(exc, HTTPException):
                     return  # the connection was lost, but an event would not fit in here
                 raise exc
             if events.answer_ended:
                 return
+        error = events.unread_error or _describe_failure(self._relay)
+        logger.warning("Request failed after its stream had started: %r", error["message"])
         # Without the blank line, the client would read the error as a part of a cut event.
-        yield (b"" if events.between_events else b"\n\n") + _error_event(self._relay)
+        yield (b"" if events.between_events else b"\n\n") + events.error_event(error)
 
 
 def create_app(
@@ -239,8 +314,11 @@ def create_app(
         lifespan=lifespan,
     )
 
-    async def verify_api_key(authorization: str | None = Header(default=None)) -> None:
-        if not cfg.api_key:
+    async def verify_api_key(
+        authorization: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
+    ) -> None:
+        if not cfg.api_key or x_api_key == cfg.api_key:
             return
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="Missing Bearer API key")
@@ -362,11 +440,34 @@ def create_app(
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail=f"Upstream error: {exc}") from exc
 
+    async def _read_body(request: Request, required: str) -> dict[str, Any]:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+
+        if not isinstance(payload, dict) or required not in payload:
+            raise HTTPException(status_code=400, detail=f"Request body must contain '{required}'")
+        return payload
+
+    def _log_request(
+        endpoint: str, payload: dict[str, Any], effort: str | None, estimated_ctx: int
+    ) -> None:
+        logger.info(
+            "%s request: model=%s effort=%s min_slot_ctx=%d stream=%s",
+            endpoint,
+            payload.get("model"),
+            effort,
+            estimated_ctx,
+            bool(payload.get("stream", False)),
+        )
+
     async def _forward_upstream(
         request: Request,
         endpoint_path: str,
         upstream_payload: dict[str, Any],
         estimated_ctx: int,
+        events: _EventTracker,
     ) -> Response:
         if (error := too_long_error(upstream_payload, estimated_ctx, cfg)) is not None:
             return JSONResponse(error, status_code=400)
@@ -426,7 +527,7 @@ def create_app(
             raise
         finally:
             watch.cancel()
-        return _RelayResponse(relay, _cancel_relay, output, interval, answer)
+        return _RelayResponse(relay, _cancel_relay, output, interval, answer, events)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -449,45 +550,65 @@ def create_app(
 
     @app.post("/v1/chat/completions", dependencies=[Depends(verify_api_key)])
     async def chat_completions(request: Request) -> Response:
-        try:
-            payload = await request.json()
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
-
-        if not isinstance(payload, dict) or "messages" not in payload:
-            raise HTTPException(status_code=400, detail="Request body must contain 'messages'")
-
+        payload = await _read_body(request, "messages")
         upstream_payload, estimated_ctx, resolved_effort = normalize_chat_payload(payload, cfg)
-        logger.info(
-            "chat.completions request: model=%s effort=%s min_slot_ctx=%d stream=%s",
-            payload.get("model"),
-            resolved_effort,
-            estimated_ctx,
-            bool(payload.get("stream", False)),
-        )
+        _log_request("chat.completions", payload, resolved_effort, estimated_ctx)
         return await _forward_upstream(
             request,
             "/v1/chat/completions",
             upstream_payload,
             estimated_ctx,
+            _EventTracker(),
         )
 
     @app.post("/v1/completions", dependencies=[Depends(verify_api_key)])
     async def completions(request: Request) -> Response:
-        try:
-            payload = await request.json()
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
-
-        if not isinstance(payload, dict) or "prompt" not in payload:
-            raise HTTPException(status_code=400, detail="Request body must contain 'prompt'")
-
+        payload = await _read_body(request, "prompt")
         upstream_payload, estimated_ctx = normalize_completion_payload(payload, cfg)
         return await _forward_upstream(
             request,
             "/v1/completions",
             upstream_payload,
             estimated_ctx,
+            _EventTracker(),
+        )
+
+    @app.post("/v1/messages", dependencies=[Depends(verify_api_key)])
+    async def messages(request: Request) -> Response:
+        payload = await _read_body(request, "messages")
+        upstream_payload, estimated_ctx, resolved_effort = normalize_messages_payload(payload, cfg)
+        _log_request("messages", payload, resolved_effort, estimated_ctx)
+        try:
+            return await _forward_upstream(
+                request,
+                "/v1/messages",
+                upstream_payload,
+                estimated_ctx,
+                _MessagesTracker(),
+            )
+        except HTTPException as exc:
+            if exc.status_code == 503:
+                # Claude Code would look for a GPU again and again.
+                exc.headers = {"x-should-retry": "false"}
+            raise
+
+    @app.post("/v1/responses", dependencies=[Depends(verify_api_key)])
+    async def responses(request: Request) -> Response:
+        payload = await _read_body(request, "input")
+        if payload.get("previous_response_id") is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="previous_response_id is not supported: send the whole conversation as input",
+            )
+
+        upstream_payload, estimated_ctx, resolved_effort = normalize_responses_payload(payload, cfg)
+        _log_request("responses", payload, resolved_effort, estimated_ctx)
+        return await _forward_upstream(
+            request,
+            "/v1/responses",
+            upstream_payload,
+            estimated_ctx,
+            _ResponsesTracker(),
         )
 
     @app.get("/admin/status", dependencies=[Depends(verify_api_key)])

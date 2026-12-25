@@ -1,4 +1,4 @@
-"""OpenAI-compatible model registry, reasoning effort normalization, and context estimation."""
+"""Model registry, request bodies for llama-server, reasoning effort, and context estimation."""
 
 from __future__ import annotations
 
@@ -21,6 +21,9 @@ DEFAULT_EFFORT_LEVELS: tuple[str, ...] = ("off", "low", "high", "xhigh")
 
 # Room kept free for the reply when choosing a GPU, whatever `max_tokens` the client asks for
 REPLY_RESERVE_TOKENS = 4096
+
+# Fields of all endpoints that end up in the prompt
+PROMPT_FIELDS = ("messages", "prompt", "system", "instructions", "input", "tools", "functions")
 
 # Names that clients use for the thinking budget; the first one that is given counts.
 # `thinking.budget_tokens` comes after them.
@@ -92,13 +95,17 @@ def _normalize_effort_value(raw: Any, allowed: tuple[str, ...] = DEFAULT_EFFORT_
     return None
 
 
-def resolve_reasoning_effort(payload: dict[str, Any], settings: Settings) -> str:
-    """Resolve target reasoning effort with explicit caller priority."""
+def resolve_reasoning_effort(payload: dict[str, Any], settings: Settings, *preferred: Any) -> str:
+    """Resolve target reasoning effort with explicit caller priority.
+
+    The first of the `preferred` values that names a level comes before everything in `payload`.
+    """
     allowed = settings.model_profile.reasoning_efforts or DEFAULT_EFFORT_LEVELS
 
-    explicit = _normalize_effort_value(payload.get("reasoning_effort"), allowed)
-    if explicit is not None:
-        return explicit
+    for value in (*preferred, payload.get("reasoning_effort")):
+        explicit = _normalize_effort_value(value, allowed)
+        if explicit is not None:
+            return explicit
 
     ctk = payload.get("chat_template_kwargs")
     if isinstance(ctk, dict):
@@ -160,16 +167,7 @@ def _count_text_chars(obj: Any) -> int:
 
 def estimate_prompt_tokens(payload: dict[str, Any]) -> int:
     """Estimate the length of the prompt, tool definitions included, from its characters."""
-    chars = 0
-    if "messages" in payload:
-        chars += _count_text_chars(payload["messages"])
-    if "prompt" in payload:
-        chars += _count_text_chars(payload["prompt"])
-    if "tools" in payload:
-        chars += _count_text_chars(payload["tools"])
-    if "functions" in payload:
-        chars += _count_text_chars(payload["functions"])
-
+    chars = sum(_count_text_chars(payload.get(name)) for name in PROMPT_FIELDS)
     return math.ceil(chars / 3.5) + 256
 
 
@@ -211,26 +209,26 @@ def too_long_error(
     }
 
 
-def normalize_chat_payload(
-    payload: dict[str, Any],
+def _add_controls(
+    target: dict[str, Any],
+    client: dict[str, Any],
     settings: Settings,
-) -> tuple[dict[str, Any], int, str | None]:
-    """Normalize an incoming OpenAI chat completion payload for llama-server.
+    budget: int | None,
+    *preferred_efforts: Any,
+) -> str | None:
+    """Add the reasoning effort, sampling defaults and thinking budget to `target`.
 
-    Returns the upstream payload, the smallest slot context it needs, and the reasoning effort.
-    Raises HTTPException (400) if the thinking budget of the client is invalid.
+    `client` holds what the client asks for, and may be `target` itself. Returns the effort.
     """
-    upstream = copy.deepcopy(payload)
-    estimated_ctx = estimate_required_context(upstream)
     profile = settings.model_profile
 
     resolved_effort: str | None = None
     if settings.enable_reasoning_controls:
-        effort = resolve_reasoning_effort(upstream, settings)
+        effort = resolve_reasoning_effort(client, settings, *preferred_efforts)
         resolved_effort = effort
         thinking_enabled = effort != "off"
 
-        ctk = upstream.get("chat_template_kwargs")
+        ctk = client.get("chat_template_kwargs")
         if not isinstance(ctk, dict):
             ctk = {}
         else:
@@ -238,10 +236,10 @@ def normalize_chat_payload(
 
         ctk["enable_thinking"] = thinking_enabled
         ctk["reasoning_effort"] = effort
-        if "preserve_thinking" in upstream and "preserve_thinking" not in ctk:
-            ctk["preserve_thinking"] = bool(upstream.pop("preserve_thinking"))
-        upstream["chat_template_kwargs"] = ctk
-        upstream["reasoning_effort"] = effort
+        if "preserve_thinking" in target and "preserve_thinking" not in ctk:
+            ctk["preserve_thinking"] = bool(target.pop("preserve_thinking"))
+        target["chat_template_kwargs"] = ctk
+        target["reasoning_effort"] = effort
 
         # Apply profile-specific recommended sampling defaults only when absent
         if thinking_enabled:
@@ -252,24 +250,97 @@ def normalize_chat_payload(
             defaults = dict(profile.sampling_non_thinking)
 
         for key, default_val in defaults.items():
-            if key not in upstream or upstream[key] is None:
-                upstream[key] = default_val
+            if client.get(key) is None:
+                target[key] = default_val
 
-    budget = _client_reasoning_budget(upstream)
     if (
         budget is None
         and resolved_effort not in (None, "off")
-        and upstream.get("grammar") is None  # llama-server fails with a grammar and a budget
+        and client.get("grammar") is None  # llama-server fails with a grammar and a budget
         and settings.default_reasoning_budget > 0
     ):
         budget = settings.default_reasoning_budget
     if budget is not None:
-        upstream["reasoning_budget_tokens"] = budget
-        if budget > 0 and upstream.get("reasoning_budget_message") is None:
-            upstream["reasoning_budget_message"] = REASONING_BUDGET_MESSAGE
+        target["reasoning_budget_tokens"] = budget
+        if budget > 0:
+            message = client.get("reasoning_budget_message")
+            target["reasoning_budget_message"] = (
+                REASONING_BUDGET_MESSAGE if message is None else message
+            )
+    return resolved_effort
 
+
+def normalize_chat_payload(
+    payload: dict[str, Any],
+    settings: Settings,
+    *preferred_efforts: Any,
+) -> tuple[dict[str, Any], int, str | None]:
+    """Normalize an incoming OpenAI chat completion payload for llama-server.
+
+    Returns the upstream payload, the smallest slot context it needs, and the reasoning effort.
+    Raises HTTPException (400) if the thinking budget of the client is invalid.
+    """
+    upstream = copy.deepcopy(payload)
+    estimated_ctx = estimate_required_context(upstream)
+    budget = _client_reasoning_budget(upstream)
+    effort = _add_controls(upstream, upstream, settings, budget, *preferred_efforts)
     upstream["model"] = settings.upstream_model_alias
-    return upstream, estimated_ctx, resolved_effort
+    return upstream, estimated_ctx, effort
+
+
+def normalize_responses_payload(
+    payload: dict[str, Any],
+    settings: Settings,
+) -> tuple[dict[str, Any], int, str | None]:
+    """Normalize an OpenAI /v1/responses payload; see normalize_chat_payload().
+
+    `reasoning` must not stay: its effort would win over ours in llama-server.
+    """
+    reasoning = payload.get("reasoning")
+    effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+    rest = {name: value for name, value in payload.items() if name != "reasoning"}
+    return normalize_chat_payload(rest, settings, effort)
+
+
+def normalize_messages_payload(
+    payload: dict[str, Any],
+    settings: Settings,
+) -> tuple[dict[str, Any], int, str | None]:
+    """Normalize an Anthropic /v1/messages payload; see normalize_chat_payload().
+
+    llama-server knows only a few fields of such a body. It takes all others from `extra_params`,
+    which win over the body.
+    """
+    upstream = copy.deepcopy(payload)
+    estimated_ctx = estimate_required_context(upstream)
+
+    def pop_object(name: str) -> dict[str, Any]:
+        value = upstream.pop(name, None)
+        return value if isinstance(value, dict) else {}
+
+    extra = pop_object("extra_params")
+    budget = _client_reasoning_budget(upstream)
+    if budget is None:
+        budget = _client_reasoning_budget(extra)
+    efforts = (
+        "off" if pop_object("thinking").get("type") == "disabled" else None,
+        pop_object("output_config").get("effort"),
+        upstream.pop("reasoning_effort", None),
+        extra.pop("reasoning_effort", None),
+    )
+    if template_kwargs := pop_object("chat_template_kwargs"):
+        nested = extra.get("chat_template_kwargs")
+        extra["chat_template_kwargs"] = (
+            nested | template_kwargs if isinstance(nested, dict) else template_kwargs
+        )
+
+    names = ("model", "temperature", "top_p", "top_k", "grammar", "reasoning_budget_message")
+    client = extra | {name: upstream[name] for name in names if upstream.get(name) is not None}
+    effort = _add_controls(extra, client, settings, budget, *efforts)
+    if extra:
+        upstream["extra_params"] = extra
+    upstream["model"] = settings.upstream_model_alias
+    return upstream, estimated_ctx, effort
 
 
 def normalize_completion_payload(
