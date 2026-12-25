@@ -9,7 +9,8 @@ Usage:
 
 `run` opens a GPU and spends compute units; the other commands never open one. Exit codes of `run`:
 0 every requested task is answered, 1 stopped early and the same command goes on, 2 refused
-before anything was opened, 3 nobody could confirm that the GPU is closed.
+before anything was opened, 3 nobody could confirm that the GPU is closed. `close` also ends a
+`run` that is still going.
 
 A part is a Python file, `scripts/benchmark_parts/<name>.py` or any path, with
 
@@ -33,6 +34,7 @@ import contextlib
 import fcntl
 import hashlib
 import importlib.util
+import itertools
 import json
 import math
 import os
@@ -91,7 +93,8 @@ REFUSALS = 15
 REFUSAL_WAIT_SECONDS = 240.0
 FRUITLESS_SESSIONS = 2
 
-SLOTS_SECONDS = 0.2
+SAMPLING_READINGS = 3
+SLOTS_SECONDS = 5.0
 SAMPLING_TOLERANCE = 0.001
 RETRY_SECONDS = 10.0
 FAILURES_IN_A_ROW = 5
@@ -203,10 +206,25 @@ class Session:
     name: str
     started: float = 0.0
     limit: float = 0.0  # M, in minutes
-    minutes: float | None = None  # how long the GPU counts as open; None until it is closed
-    vms: set[str] = field(default_factory=set)
+    minutes: float | None = None  # how long the GPU was open; None until it is closed
     balances: list[float] = field(default_factory=list)
     commit: str | None = None
+
+    @property
+    def spent_minutes(self) -> float:
+        """How long the GPU counts as open: while nobody has checked, until now or the limit."""
+        if self.minutes is not None:
+            return self.minutes
+        return max(0.0, min((now() - self.started) / 60, self.limit))
+
+    @property
+    def drop(self) -> float:
+        """What the balance has lost. Compute units that were bought meanwhile do not hide it."""
+        return sum(max(0.0, a - b) for a, b in itertools.pairwise(self.balances))
+
+    @property
+    def spent_cu(self) -> float:
+        return max(self.spent_minutes / 60 * CU_PER_HOUR, self.drop)
 
 
 class Folder:
@@ -302,8 +320,6 @@ class Folder:
                 case "session":
                     session.started = datetime.fromisoformat(event["at"]).timestamp()
                     session.limit, session.commit = event["limit_minutes"], event["commit"]
-                case "gpu":
-                    session.vms.add(event["vm"])
                 case "balance":
                     session.balances.append(event["cu"])
                 case "closed":
@@ -313,11 +329,12 @@ class Folder:
     def unclosed(self) -> list[str]:
         return [name for name, session in self.sessions().items() if session.minutes is None]
 
-    def spent_minutes(self) -> float:
-        return sum(
-            max(0.0, min((now() - s.started) / 60, s.limit)) if s.minutes is None else s.minutes
-            for s in self.sessions().values()
-        )
+    def spent_cu(self) -> float:
+        return sum(session.spent_cu for session in self.sessions().values())
+
+    def close_commands(self) -> int:
+        """How often somebody has called `close` for this run."""
+        return sum(event["kind"] == "close" for event in self.events())
 
     def given_up(self) -> set[str]:
         cuts = collections.Counter(e["task"] for e in self.events() if e["kind"] == "cut")
@@ -424,6 +441,11 @@ def unit_name(session: str) -> str:
     return f"colab-serve-bench-{session}"
 
 
+def vm_prefix(session: str) -> str:
+    """What the names of all VMs of a session begin with, and of no other VM."""
+    return f"bench-{session}-"
+
+
 def recorded_vms(folder: Folder, session: str) -> set[str]:
     """The VMs that the service of a session has requested and not deleted for certain."""
     records = Path(session_paths(folder, session)["COLAB_SERVE_STATE_DIR"])
@@ -451,56 +473,85 @@ def stop_signals_held() -> Iterator[None]:
         signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
+async def unfinished_sessions(folder: Folder) -> tuple[list[str], str]:
+    """The sessions that may have a GPU, now or later, and why the account cannot be read, if so."""
+    vms: set[str] = set()
+    problem = ""
+    try:
+        vms = await account_vms(make_backend(folder))
+    except (ColabDriverError, OSError) as exc:
+        problem = f"Cannot list the GPUs of this account: {exc}"
+    names = [
+        name
+        for name, session in folder.sessions().items()
+        if session.minutes is None
+        or recorded_vms(folder, name)
+        or any(vm.startswith(vm_prefix(name)) for vm in vms)
+    ]
+    return names, problem
+
+
 async def close_session(folder: Folder, name: str, *, refused: bool = False) -> bool:
     """End a session, and return whether its GPU is certainly gone.
 
     Every way out of a run, the `close` command and the timer lead here; it can run any number of
-    times. Only the list of the account counts as proof, not that a deletion was accepted. Until
-    then the timer stays, and it repeats this. `refused` says that Colab gave no GPU.
+    times. Only the list of the account counts as proof, not that a deletion was accepted or that
+    colab-serve has no record of a VM. Until then the timer stays, and it repeats this. `refused`
+    says that Colab gave no GPU.
     """
     session = folder.sessions().get(name) or Session(name)
     backend = make_backend(folder, name)
-    vms = session.vms | recorded_vms(folder, name)
+    known = recorded_vms(folder, name)  # only to tell the user
     was_open = gone = False
     problem = ""
+
+    async def open_vms() -> set[str]:
+        return {vm for vm in await account_vms(backend) if vm.startswith(vm_prefix(name))}
+
+    def may_appear() -> bool:
+        """A record that is left belongs to a request that was cut short: Colab may still obey."""
+        limit = session.started + session.limit * 60
+        return bool(recorded_vms(folder, name)) and now() < limit
+
     with stop_signals_held():
         # First, so that nothing can open another GPU. The service also deletes its own.
         command("systemctl", "--user", "stop", f"{unit_name(name)}.service")
         for attempt in range(CLOSE_ATTEMPTS):
             if attempt > 0:
                 await asyncio.sleep(CLOSE_RETRY_SECONDS)
-            vms |= recorded_vms(folder, name)
             try:
-                if still_open := vms & await account_vms(backend):
+                if still_open := await open_vms():
                     was_open = True
+                    known |= still_open
                     for vm in sorted(still_open):
                         await backend.stop_session(vm)
-                    still_open = vms & await account_vms(backend)
+                    still_open = await open_vms()
             except (ColabDriverError, OSError) as exc:
-                problem = f" ({exc})"
+                problem, gone = f" ({exc})", False
                 continue
             gone = not still_open
-            # A record that is left belongs to a request that was cut short. Its VM can still
-            # appear, so look again.
-            if gone and not recorded_vms(folder, name):
+            if gone and not may_appear():
                 break
         if not gone:
             say(
                 f"Could not confirm that the GPU is closed{problem}. Name of the VM: "
-                f"{', '.join(sorted(vms)) or 'unknown'}. Close it at {COLAB_URL}, or run "
-                f"`python scripts/benchmark.py close {folder.path}`."
+                f"{', '.join(sorted(known)) or vm_prefix(name) + '...'}. Close it at {COLAB_URL}, "
+                f"or run `python scripts/benchmark.py close {folder.path}`."
             )
             return False
 
-        minutes = max(0.0, now() - session.started) / 60
-        if not was_open:
-            # It closed itself, by the limit at the latest.
-            minutes = 0.0 if refused else min(minutes, session.limit)
         if session.minutes is None or was_open:
+            minutes = max(0.0, now() - session.started) / 60
+            # If it was closed already, that was at the limit at the latest. After that, the
+            # balance may have fallen because of other work.
+            late = not was_open and minutes > session.limit
+            if not late:
+                folder.balance(name, await read_balance(backend))
+            if not was_open:
+                minutes = 0.0 if refused else min(minutes, session.limit)
             folder.event("closed", session=name, minutes=round(minutes, 3))
-        if not recorded_vms(folder, name) or now() >= session.started + session.limit * 60:
+        if not may_appear():
             command("systemctl", "--user", "stop", f"{unit_name(name)}-close.timer")
-        folder.balance(name, await read_balance(backend))
     return True
 
 
@@ -594,9 +645,12 @@ class Runner:
         self.answered = set(folder.answers(repair=True))
         self.failures = 0
         self.closing = self.stop_requested = False
+        self.close_commands = folder.close_commands()
         # Of the current session:
-        self.name = self.vm = self.tunnel_url = ""
+        self.name = self.vm = ""
         self.started = self.limit = 0.0
+        self.seeds: set[int] = set()
+        self.sampling_lock = asyncio.Lock()
         self.sampling_checked = False
         self.service: httpx.AsyncClient
 
@@ -605,7 +659,7 @@ class Runner:
         return [task for task in self.tasks if task["id"] not in settled]
 
     def minutes_left(self) -> float:
-        return self.max_cu * 60 / CU_PER_HOUR - self.folder.spent_minutes()
+        return (self.max_cu - self.folder.spent_cu()) / CU_PER_HOUR * 60
 
     async def run(self) -> None:
         self.main_task = asyncio.current_task()
@@ -613,6 +667,7 @@ class Runner:
             asyncio.get_running_loop().add_signal_handler(signum, self.on_signal)
         try:
             if await self.check_account():
+                self.folder.save_conditions(self.conditions)  # a refused call settles nothing
                 await self.run_sessions()
         except asyncio.CancelledError:
             raise Stopped("Stopped by a signal.") from None
@@ -638,19 +693,18 @@ class Runner:
 
     async def check_account(self) -> bool:
         """The last checks before a GPU is requested. Returns whether there is anything to ask."""
-        for name in self.folder.unclosed():
-            say(f"Closing session {name}, which was left open.")
+        names, problem = await unfinished_sessions(self.folder)
+        for name in names:
+            say(f"Closing what may be left of session {name}.")
             await self.close(name)
+        if problem:
+            raise Refused(problem)
         if not self.left():
             return False
         try:
             vms = await account_vms(make_backend(self.folder))
         except (ColabDriverError, OSError) as exc:
             raise Refused(f"Cannot list the GPUs of this account: {exc}") from None
-        for name in self.folder.sessions():  # one that appeared after its session was closed
-            if vms & recorded_vms(self.folder, name):
-                vms -= recorded_vms(self.folder, name)
-                await self.close(name)
         if vms:
             raise Refused(
                 f"This account already has a GPU: {', '.join(sorted(vms))}. This run did not open "
@@ -674,7 +728,10 @@ class Runner:
                 if refusals >= REFUSALS:
                     raise Stopped(f"Colab had no free {GPU} in {refusals} attempts.") from None
                 say(f"Colab has no free {GPU}. Trying again in {REFUSAL_WAIT_SECONDS:g} seconds.")
-                await asyncio.sleep(REFUSAL_WAIT_SECONDS)
+                ends = now() + REFUSAL_WAIT_SECONDS
+                while now() < ends:
+                    self.check_close_command()
+                    await asyncio.sleep(CLOCK_SECONDS)
             except SessionLost as exc:
                 say(f"The session has ended: {exc}")
                 fruitless = fruitless + 1 if len(self.answered) == answered else 0
@@ -693,7 +750,8 @@ class Runner:
         if self.limit < MIN_SESSION_MINUTES:
             raise Stopped(f"Less than {MIN_SESSION_MINUTES:g} minutes are left of the limit.")
         self.started = now()
-        self.vm = self.tunnel_url = ""
+        self.vm = ""
+        self.seeds.clear()
         self.sampling_checked = False
         self.folder.event(
             "session",
@@ -716,7 +774,7 @@ class Runner:
                 trust_env=False,  # no proxy
             ) as self.service:
                 await join(
-                    [self.measure(), self.watch_clock(), self.watch_balance(balance)],
+                    [self.measure(), self.watch_clock(), self.watch_balance()],
                     asyncio.FIRST_COMPLETED,
                 )
         except Exception as exc:
@@ -728,9 +786,9 @@ class Runner:
             self.check_close_command()
 
     def check_close_command(self) -> None:
-        """Another GPU must not follow if somebody has called `close`."""
-        if any(e["kind"] == "close" and e["session"] == self.name for e in self.folder.events()):
-            raise Stopped("The command `close` has ended the session.")
+        """Another GPU must not follow if somebody has called `close` since this run began."""
+        if self.folder.close_commands() > self.close_commands:
+            raise Stopped("The command `close` has ended the run.")
 
     def set_timer(self) -> None:
         """Let systemd close the session at the limit, even if this script and the service are gone.
@@ -767,7 +825,7 @@ class Runner:
             "HOME": os.environ["HOME"],
             **caller_settings(),
             **session_paths(self.folder, self.name),
-            "COLAB_SERVE_SESSION_PREFIX": "bench",
+            "COLAB_SERVE_SESSION_PREFIX": vm_prefix(self.name).removesuffix("-"),
             "COLAB_SERVE_LOCAL_TUNNEL_PORT": str(free_port()),
             "COLAB_SERVE_IDLE_TIMEOUT_SECONDS": str(IDLE_TIMEOUT_SECONDS),
             "COLAB_SERVE_GPU_TIERS": json.dumps({GPU: tier.model_dump()}),
@@ -797,31 +855,27 @@ class Runner:
         return port
 
     async def watch_clock(self) -> None:
+        # The first check comes before the GPU is requested.
         while now() < self.started + (self.limit - SESSION_ENDS_BEFORE) * 60:
             self.check_close_command()
             await asyncio.sleep(CLOCK_SECONDS)
         raise Stopped("The time that --max-cu allows is over.")
 
-    async def watch_balance(self, before: float | None) -> None:
+    async def watch_balance(self) -> None:
         """Stop if the balance falls faster than the time allows. It may lag or be unreadable."""
         backend = make_backend(self.folder, self.name)
         while True:
             await asyncio.sleep(BALANCE_SECONDS)
-            balance = await read_balance(backend)
-            self.folder.balance(self.name, balance)
-            if before is None or balance is None:
-                continue
-            if before - balance >= self.limit / 60 * CU_PER_HOUR - BALANCE_MARGIN_CU:
+            self.folder.balance(self.name, await read_balance(backend))
+            drop = self.folder.sessions()[self.name].drop
+            if drop >= self.limit / 60 * CU_PER_HOUR - BALANCE_MARGIN_CU:
                 raise Stopped("The balance has fallen by nearly what --max-cu allows.")
 
     async def measure(self) -> None:
         await self.open_gpu()
         queue = collections.deque(self.left())
         workers = [self.work(queue) for _ in range(min(self.conditions["slots"], len(queue)))]
-        await join(
-            [join(workers, asyncio.FIRST_EXCEPTION), self.watch_sampling()],
-            asyncio.FIRST_COMPLETED,
-        )
+        await join(workers, asyncio.FIRST_EXCEPTION)
         if self.left():
             raise Stopped("The time for new tasks that --max-cu allows is over.")
 
@@ -850,7 +904,7 @@ class Runner:
 
         status = response.json()
         gpu = status["active_session"]
-        self.vm, self.tunnel_url = gpu["session_name"], gpu.pop("tunnel_url")
+        self.vm = gpu["session_name"]
         self.folder.event("gpu", session=self.name, vm=self.vm, details=gpu)
         version = gpu["llama_cpp_version"]
         wanted = {
@@ -871,28 +925,42 @@ class Runner:
             self.folder.save_conditions(self.conditions)
         say(f"{gpu['gpu_name']} is ready: llama.cpp {version}, {gpu['parallel_slots']} slots.")
 
-    async def watch_sampling(self) -> None:
-        """Compare what llama-server uses for the first answer with what it should use."""
-        async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
-            used: dict[str, Any] | None = None
-            while used is None:
-                await asyncio.sleep(SLOTS_SECONDS)
-                with contextlib.suppress(httpx.HTTPError, ValueError):
-                    slots = (await client.get(f"{self.tunnel_url}/slots")).json()
-                    used = next(
-                        (s["params"] for s in slots if s.get("is_processing") and s.get("params")),
-                        None,
-                    )
-        self.folder.event("sampling", session=self.name, params=used)
-        wrong = []
-        for key, value in (NO_PENALTY | self.conditions["sampling"]).items():
-            seen = used.get(key, None if key in self.conditions["sampling"] else value)
-            if seen is None or abs(seen - value) > SAMPLING_TOLERANCE * abs(value):
-                wrong.append(f"{key}: expected {value}, got {seen}")
-        if wrong:
-            raise Stopped(f"llama-server uses other sampling settings. {'; '.join(wrong)}")
-        self.sampling_checked = True
-        await asyncio.Event().wait()  # `measure` ends with the workers
+    async def check_sampling(self, tunnel_url: str) -> None:
+        """Compare what llama-server used for our requests with what it should use.
+
+        The first complete answer of a session calls this. Others that arrive meanwhile wait at
+        the lock, so that none is saved before the check has passed.
+        """
+        async with self.sampling_lock:
+            if self.sampling_checked:
+                return
+            used = None
+            for attempt in range(SAMPLING_READINGS):
+                if attempt > 0:
+                    await asyncio.sleep(SLOTS_SECONDS)
+                if used := await self.read_sampling(tunnel_url):
+                    break
+            else:
+                raise Stopped("llama-server does not show which sampling settings it uses.")
+            self.folder.event("sampling", session=self.name, params=used)
+            wrong = []
+            for key, value in (NO_PENALTY | self.conditions["sampling"]).items():
+                seen = used.get(key, None if key in self.conditions["sampling"] else value)
+                if seen is None or abs(seen - value) > SAMPLING_TOLERANCE * abs(value):
+                    wrong.append(f"{key}: expected {value}, got {seen}")
+            if wrong:
+                raise Stopped(f"llama-server uses other sampling settings. {'; '.join(wrong)}")
+            self.sampling_checked = True
+
+    async def read_sampling(self, tunnel_url: str) -> dict[str, Any] | None:
+        """The parameters of a slot that works on one of our requests, or did so last."""
+        try:
+            async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
+                slots = (await client.get(f"{tunnel_url}/slots")).json()
+            shown = [slot.get("params") or {} for slot in slots]
+        except (httpx.HTTPError, ValueError, AttributeError, TypeError):  # or an error message
+            return None
+        return next((params for params in shown if params.get("seed") in self.seeds), None)
 
     async def work(self, queue: collections.deque[Task]) -> None:
         """Do one task after another; there is one worker for each slot."""
@@ -910,7 +978,7 @@ class Runner:
         """Send a task and save the answer. Returns False if there is no complete answer."""
         about = {"session": self.name, "task": task["id"]}
         self.folder.event("asked", **about)
-        answer, kind, problem, final = None, "cut", "", False
+        answer, problem, final = None, "", False
         try:
             answer = await self.read_answer(task)
         except Incomplete as exc:
@@ -918,12 +986,12 @@ class Runner:
         except (httpx.HTTPError, ValueError) as exc:
             problem = repr(exc)
         # colab-serve replaces a GPU that it has lost, perhaps by one with another llama.cpp.
-        lost = await self.current_vm() != self.vm
+        gpu = await self.active_gpu()
+        lost = gpu.get("session_name") != self.vm
         if lost:
             problem = f"the GPU was lost while answering. {problem}"
-        elif answer is not None and not self.sampling_checked:
-            kind, problem = "unchecked", "llama-server had not shown its sampling settings yet"
         if answer is not None and not problem:
+            await self.check_sampling(gpu["tunnel_url"])
             self.folder.save_answer(answer)
             self.answered.add(task["id"])
             self.failures = 0
@@ -931,7 +999,7 @@ class Runner:
             say(f"{len(self.answered)} answered. {task['id']}: {tokens} tokens, {seconds:.0f} s")
             return True
 
-        self.folder.event(kind, reason=problem, **about)
+        self.folder.event("cut", reason=problem, **about)
         say(f"{task['id']}: no complete answer: {problem}")
         self.failures += 1
         if final:
@@ -942,12 +1010,12 @@ class Runner:
             raise Stopped(f"{self.failures} requests in a row gave no complete answer.")
         return False
 
-    async def current_vm(self) -> str | None:
+    async def active_gpu(self) -> dict[str, Any]:
+        """What colab-serve says about its GPU; empty if it has none."""
         try:
-            active = (await self.service.get("/admin/status")).json()["active_session"]
+            return (await self.service.get("/admin/status")).json()["active_session"] or {}
         except (httpx.HTTPError, ValueError):
-            return None
-        return active["session_name"] if active else None
+            return {}
 
     async def read_answer(self, task: Task) -> Row:
         """Return the answer to a task. Raises Incomplete without one."""
@@ -959,6 +1027,7 @@ class Runner:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        self.seeds.add(body["seed"])
         text = thinking = ""
         first = finish = usage = None
         began = time.monotonic()
@@ -1104,7 +1173,6 @@ def command_run(args: argparse.Namespace) -> int:
         conditions = match_conditions(folder, conditions, llama_cpp)
         requested = tasks[: args.tasks]
         runner = Runner(folder, conditions, tier, requested, args.max_cu)
-        folder.save_conditions(conditions)
         asyncio.run(runner.run())
     given_up = {task["id"] for task in requested} - runner.answered
     say(f"{len(requested) - len(given_up)} of {len(requested)} tasks are answered.")
@@ -1120,12 +1188,13 @@ def command_close(args: argparse.Namespace) -> int:
     folder = Folder(args.run)
     if not folder.path.is_dir():
         raise Refused(f"{folder.path} does not exist.")
-    names = [args.session] if args.session else folder.unclosed()
-    for name in names:
-        folder.event("close", session=name)  # for a `run` that is still going
+    names, problem = [args.session], ""
+    if args.session is None:
+        folder.event("close")  # first, so that a `run` that is still going opens no other GPU
+        names, problem = asyncio.run(unfinished_sessions(folder))
     failed = [name for name in names if not asyncio.run(close_session(folder, name))]
-    if failed:
-        raise Unconfirmed("A GPU may still be running.")
+    if failed or problem:
+        raise Unconfirmed(f"A GPU may still be running. {problem}".strip())
     say(f"Closed: {', '.join(names)}" if names else "No session of this run is open.")
     return 0
 
@@ -1257,12 +1326,11 @@ class Result:
         tokens = [a["completion_tokens"] for a in answers]
         seconds = [a["seconds"] for a in answers]
         sessions = self.folder.sessions().values()
-        minutes = self.folder.spent_minutes()
-        balances = [s.balances for s in sessions if s.minutes != 0]
-        cost = "could not be read"
-        if all(len(b) > 1 for b in balances):
-            drop = sum(b[0] - b[-1] for b in balances)
-            cost = f"{drop:.2f} CU (of the whole account; may lag behind)"
+        minutes = sum(s.spent_minutes for s in sessions)
+        drop = "could not be read"
+        if all(len(s.balances) > 1 for s in sessions if s.minutes != 0):
+            drop = f"{sum(s.drop for s in sessions):.2f} CU (of the whole account; may lag behind)"
+        spent = f"{self.folder.spent_cu():.2f} CU (at least {CU_PER_HOUR} CU per hour)"
         times = sorted(a["at"] for a in answers)
         rows = [
             ("", ""),
@@ -1295,8 +1363,8 @@ class Result:
             ("colab-serve", ", ".join(sorted({s.commit for s in sessions if s.commit}))),
             ("Protocol", c["protocol"]),
             ("GPU time", f"{minutes:.1f} minutes"),
-            ("Cost by the balance", cost),
-            ("Cost at most", f"{minutes / 60 * CU_PER_HOUR:.2f} CU ({CU_PER_HOUR} CU per hour)"),
+            ("Fall of the balance", drop),
+            ("Cost that counts for the limit", spent),
         ]
         return f"## {self.title()}\n\n{table(rows)}"
 
@@ -1316,7 +1384,7 @@ class Result:
             cu = minutes / 60 * CU_PER_HOUR
             rows.append((name, f"{minutes:.1f}", f"{cu:.1f}"))
         margin = ASKING_ENDS_BEFORE / 60 * CU_PER_HOUR
-        limit = self.folder.spent_minutes() / 60 * CU_PER_HOUR + cu + margin
+        limit = self.folder.spent_cu() + cu + margin
         limit = math.ceil(round(limit * 10, 6)) / 10
         return (
             f"### Estimate for the {left} tasks that are left\n\n{table(rows)}\n\n"

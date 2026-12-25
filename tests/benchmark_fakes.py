@@ -30,6 +30,8 @@ class Session:'''
 AUTH_CHANGES = {
     "\nclass Session:": TAKE,
     'J.loads(read("fault_" + op) or "null")': 'take("faults_" + op) or J.loads(read("fault_" + op) or "null")',
+    # A deletion that is accepted, but does not happen yet.
+    '(D / "server" / name).unlink(missing_ok=True)': '(D / "linger").exists() or (D / "server" / name).unlink(missing_ok=True)',
     'J.loads(read("refuse") or "null")': 'take("refusals") or J.loads(read("refuse") or "null")',
 }
 
@@ -54,8 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 D = Path({d!r})
 port = int(sys.argv[sys.argv.index("-L") + 1].split(":")[1])
-lock, active, most = threading.Lock(), [], 0
-slots_seen = threading.Event()
+lock, active, finished, most = threading.Lock(), [], [], 0
 
 def wait(condition):
     ends = time.monotonic() + 30
@@ -79,17 +80,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/slots":
             return self.send(200, dict(status="ok"))
+        show = (D / "slots_show").read_text()       # everything, only finished work, or no parameters
         with lock:
-            bodies = list(active)
+            bodies = [(body, True) for body in active if show != "finished"] + [(body, False) for body in finished[-1:]]
         params = dict(temperature=0.8, top_k=40, top_p=0.95, min_p=0.05, presence_penalty=0.0,
             frequency_penalty=0.0, repeat_penalty=1.0, dry_multiplier=0.0, samplers=["top_k"])
-        slots = []
-        for body in bodies:
+        slots = json.loads((D / "other_slots.json").read_text())
+        for body, busy in bodies:
             used = dict((k, single(body.get(k, v)) if type(v) is float else body.get(k, v)) for k, v in params.items())
-            slots.append(dict(is_processing=True, params=dict(used, **json.loads((D / "slots.json").read_text()))))
+            used = dict(dict(used, seed=body["seed"]), **json.loads((D / "slots.json").read_text()))
+            slots.append(dict(is_processing=busy, params=used))
+        if show == "no parameters":
+            slots = [dict(is_processing=slot["is_processing"]) for slot in slots]
         self.send(200, slots + [dict(is_processing=False)])
-        if bodies:
-            slots_seen.set()
     def do_POST(self):
         global most
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -103,17 +106,18 @@ class Handler(BaseHTTPRequestHandler):
                 f.write(json.dumps(dict(task=task, body=body, active=len(active))) + "\n")
         try:
             replies = json.loads((D / "replies.json").read_text()).get(task, [])
-            self.answer(task, dict(enumerate(replies)).get(earlier.count(task), dict()))
+            self.answer(task, body, dict(enumerate(replies)).get(earlier.count(task), dict()))
         except OSError:
             self.close_connection = True
         finally:
             with lock:
-                active.remove(body)
+                if body in active:
+                    active.remove(body)
     def event(self, data):
         data = b"data: " + (data if type(data) is bytes else json.dumps(data, ensure_ascii=False).encode()) + b"\n\n"
         self.wfile.write(b"%x\r\n%b\r\n" % (len(data), data))
         self.wfile.flush()
-    def answer(self, task, reply):
+    def answer(self, task, body, reply):
         end = reply.get("end", "done")
         if end == "400":
             return self.send(400, dict(error=dict(code=400, message="no such template", type="invalid_request_error")))
@@ -126,7 +130,6 @@ class Handler(BaseHTTPRequestHandler):
         text = reply.get("text", "Answer to " + task)
         if text:
             self.event(dict(choices=[dict(delta=dict(content=text))]))
-        slots_seen.wait(30)
         wait(lambda: most >= int((D / "together").read_text()))
         if reply.get("hold"):
             wait((D / "release").exists)
@@ -140,6 +143,9 @@ class Handler(BaseHTTPRequestHandler):
             if end != "no usage":
                 self.event(dict(choices=[], usage=dict(prompt_tokens=7, completion_tokens=reply.get("tokens", 11))))
             if end != "not done":
+                with lock:
+                    active.remove(body)
+                    finished.append(body)
                 self.event(b"[DONE]")
         self.wfile.write(b"0\r\n\r\n")
 
@@ -235,13 +241,13 @@ class BenchCommands(FakeCommands):
             script = root / "bin" / name
             script.write_text(text.replace("{py}", sys.executable).replace("{d!r}", repr(str(root))))
             script.chmod(0o755)
-        self.set(balance="100.0", newest="b100", manager_env="", together="0")
-        self.set(gpu={}, slots={}, replies={})
+        self.set(balance="100.0", newest="b100", manager_env="", together="0", slots_show="all")
+        self.set(gpu={}, slots={}, other_slots=[], replies={})
 
     def set(self, **files: Any) -> None:
         """Write files at once: text as it is, and anything else as JSON."""
         for name, value in files.items():
-            json_file = name in ("gpu", "slots", "replies")
+            json_file = name in ("gpu", "slots", "other_slots", "replies")
             path = self.root / (f"{name}.json" if json_file else name)
             draft = path.with_suffix(".draft")
             draft.write_text(value if isinstance(value, str) else json.dumps(value))
@@ -264,6 +270,15 @@ class BenchCommands(FakeCommands):
     @property
     def creates(self) -> list[dict[str, Any]]:
         return [call for call in self._lines("api.jsonl") if call["op"] == "create"]
+
+    @property
+    def deleted(self) -> set[str]:
+        """Names of all VMs that somebody asked Colab to delete."""
+        return {call["name"] for call in self._lines("api.jsonl") if call["op"] == "delete"}
+
+    def remove(self, *names: str) -> None:
+        for name in names:
+            (self.root / name).unlink()
 
     def units(self, kind: str) -> list[dict[str, Any]]:
         """All units that were started, also those that have ended."""

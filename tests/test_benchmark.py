@@ -192,6 +192,37 @@ class Bench:
             timer["cmd"], env=timer["env"], capture_output=True, text=True, timeout=PATIENCE
         )
 
+    def add_session(
+        self,
+        name: str,
+        *,
+        age: float = 0,
+        limit: float = 40.0,
+        closed: float | None = None,
+        balances: Any = (),
+        request: bool = False,
+    ) -> str:
+        """Add a session that began `age` minutes ago; return a name that its VM could have.
+
+        `closed`: it is recorded as closed after so many minutes. `request`: it has the record of
+        a request for a GPU that was cut short.
+        """
+        folder = benchmark.Folder(self.folder)
+        before, self.skipped = self.skipped, self.skipped - age * 60
+        folder.event("session", session=name, limit_minutes=limit, commit="c0ffee")
+        self.skipped = before
+        for cu in balances:
+            folder.event("balance", session=name, cu=cu)
+        if closed is not None:
+            folder.event("closed", session=name, minutes=closed)
+        vm = f"bench-{name}-l4-abc123"
+        if request:
+            records = self.folder / "sessions" / name / "records"
+            records.mkdir(parents=True)
+            (records / f"{vm}.json").touch()
+        (self.fake.root / "units" / f"colab-serve-bench-{name}-close.timer").touch()
+        return vm
+
     def events(self, kind: str) -> list[dict[str, Any]]:
         return [e for e in lines(self.folder / "events.jsonl") if e["kind"] == kind]
 
@@ -211,6 +242,7 @@ class Bench:
         preset: str = QWEN,
         llama_cpp: str = "b100",
         gpu_minutes: float = 20.0,
+        balance_after: float = 100.0,
         events: list[dict[str, Any]] = [],
         **grades: Any,
     ) -> Path:
@@ -241,8 +273,8 @@ class Bench:
             )
         for event in events:
             folder.event(**event)
+        folder.event("balance", session="s1", cu=balance_after)
         folder.event("closed", session="s1", minutes=gpu_minutes)
-        folder.event("balance", session="s1", cu=99.25)
         return self.folder
 
     def clean_up(self) -> None:
@@ -453,6 +485,36 @@ def test_session_ends_before_the_limit(bench, reason):
     assert message in result.output
     assert bench.answers == [] and len(bench.fake.asked) == 2
     assert_all_closed(bench)
+    again = bench.run()  # AC-32: what the balance has lost counts as well
+    assert again.code == 2 and "minutes are left" in again.output
+    assert len(bench.fake.creates) == 1
+
+
+@pytest.mark.parametrize(
+    "balances, spent, minutes",
+    [
+        ([100, 97.9], 2.1, 38),
+        ([100, 99], 1.5, 50),
+        ([100, 98.5, 148.5, 147.5], 2.5, 30),
+        ([], 1.5, 50),
+    ],
+)
+def test_spending_of_a_session(bench, balances, spent, minutes):
+    """AC-32: the larger one of 3 CU per hour and what the balance has lost."""
+    bench.folder.mkdir(parents=True)
+    bench.add_session("s1", age=60, limit=80, closed=30, balances=balances)
+    folder = benchmark.Folder(bench.folder)
+    assert folder.spent_cu() == pytest.approx(spent)
+    assert benchmark.Runner(folder, {}, None, [], 4).minutes_left() == pytest.approx(minutes)
+
+
+def test_balance_of_the_next_day(bench):
+    """AC-32: other things may have used it since the session ended."""
+    bench.folder.mkdir(parents=True)
+    bench.add_session("s1", age=24 * 60, limit=20, balances=[100])
+    bench.fake.set(balance="90")
+    assert call("close", bench.folder).code == 0
+    assert benchmark.Folder(bench.folder).spent_cu() == 1.0
 
 
 # --- Closing ----------------------------------------------------------------------------------
@@ -499,6 +561,7 @@ def test_complete_run(bench, monkeypatch):
     assert service["given"]["TimeoutStopSec"] == "45"
     assert service["given"]["WorkingDirectory"] == str(bench.folder)
     assert service["given"]["UnsetEnvironment"] == "COLAB_SERVE_API_KEY"
+    assert timer["given"]["--on-unit-inactive"] == "60"
     env = service["env"]
     assert env["COLAB_SERVE_IDLE_TIMEOUT_SECONDS"] == "120"
 
@@ -512,6 +575,8 @@ def test_complete_run(bench, monkeypatch):
     ports = [port, env["COLAB_SERVE_LOCAL_TUNNEL_PORT"]]
     assert len({*ports, "8000", "18080", str(other.server_port)}) == 5
     assert calls == []
+    session = bench.events("session")[0]["session"]
+    assert env["COLAB_SERVE_SESSION_PREFIX"] == f"bench-{session}"
     assert service["cmd"][service["cmd"].index("--host") + 1] == "127.0.0.1"
     assert json.loads(env["COLAB_SERVE_GPU_TIERS"]).keys() == {"L4"}
     tier = json.loads(env["COLAB_SERVE_GPU_TIERS"])["L4"]
@@ -524,7 +589,7 @@ def test_complete_run(bench, monkeypatch):
 
     # AC-17: order, seeds, and as many requests at a time as there are slots.
     requests = bench.fake.requests
-    assert [r["task"] for r in requests[2:]] == ORDER[2:] and len(requests) == 5
+    assert [event["task"] for event in bench.events("asked")] == ORDER and len(requests) == 5
     assert {r["task"] for r in requests[:2]} == {"d", "c"}
     assert max(r["active"] for r in requests) == 2
     bodies = {r["task"]: r["body"] for r in requests}
@@ -544,6 +609,9 @@ def test_complete_run(bench, monkeypatch):
     assert answer["session"] == bench.events("session")[0]["session"]
     assert datetime.fromisoformat(answer["at"]).utcoffset().total_seconds() == 0
     assert bench.events("sampling")[0]["params"]["samplers"] == ["top_k"]
+    # AC-32: the balance is read before the GPU is requested, and when it is closed.
+    kinds = [event["kind"] for event in lines(bench.folder / "events.jsonl")]
+    assert kinds[:3] == ["session", "balance", "gpu"] and kinds[-2:] == ["balance", "closed"]
 
     # Nothing is left to ask, so another call opens nothing.
     assert bench.run().code == 0
@@ -642,16 +710,30 @@ def test_deletion_that_fails_once(bench):
 
 
 def test_accepted_deletion_is_no_proof(bench):
-    """AC-7: Colab accepts every deletion, but still lists the VM."""
-    (auth,) = bench.fake.root.glob("venv/lib/python3*/site-packages/colab_cli/auth.py")
-    text = auth.read_text()
-    unlink = '(D / "server" / name).unlink(missing_ok=True)'
-    assert unlink in text
-    auth.write_text(text.replace(unlink, "pass"))
-    result = bench.run("--tasks", 1)
-    assert result.code == 3, result.output
-    assert bench.fake.leaked[0] in result.output
-    assert len(bench.fake.timers) == 1
+    """AC-30: while the GPU starts, Colab accepts its deletion but goes on listing the VM."""
+    bench.fake.set(linger="")
+    bench.fake.hold("ssh")
+    process = bench.start()
+    until(lambda: bench.fake.pids("ssh"), "the start of the model")
+    (vm,) = bench.fake.leaked
+    others = ["bench-l4-abc123", "bench-20261225-100000-abcdef-l4-abc123", FOREIGN]
+    for other in others:
+        bench.fake.add_vm(other)
+    process.send_signal(signal.SIGTERM)
+    output, _ = process.communicate(timeout=PATIENCE)
+    assert process.returncode == 3, output
+    assert vm in output and benchmark.COLAB_URL in output
+    assert bench.events("gpu") == [] and not list(bench.folder.glob("sessions/*/records/*"))
+    for _ in range(2):
+        result = call("close", bench.folder)
+        assert result.code == 3 and vm in result.output
+        assert len(bench.fake.timers) == 1
+    bench.fake.remove("linger", f"server/{vm}")
+    assert call("close", bench.folder).code == 0
+    assert bench.fake.deleted == {vm}
+    assert sorted(bench.fake.leaked) == sorted(others)
+    bench.fake.remove(*(f"server/{other}" for other in others))
+    assert_all_closed(bench)
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
@@ -738,51 +820,97 @@ def test_unexpected_error(bench, monkeypatch):
     assert_all_closed(bench)
 
 
-def test_close_command_ends_a_run(bench):
-    """`close` during a run also keeps the run from opening another GPU."""
-    bench.fake.set(replies={i: [{"hold": True}] for i in ORDER})
-    process = bench.start()
-    until(lambda: bench.fake.asked, "a request")
+@pytest.mark.parametrize("moment", ["GPU is open", "waiting for a GPU"])
+def test_close_command_ends_a_run(bench, moment):
+    """AC-28"""
+    if moment == "GPU is open":
+        bench.fake.set(replies={i: [{"hold": True}] for i in ORDER})
+    else:
+        bench.fake.set(refusals=[NO_RUNTIMES])
+    process = bench.start(REFUSAL_WAIT_SECONDS=2 * PATIENCE)
+    if moment == "GPU is open":
+        until(lambda: bench.fake.asked, "a request")
+    else:
+        until(lambda: bench.folder.exists() and bench.events("closed"), "the refusal")
+        until(lambda: bench.fake.timers == [], "the end of the session")
     assert call("close", bench.folder).code == 0
+    assert bench.fake.leaked == []
     output, _ = process.communicate(timeout=PATIENCE)
     assert process.returncode == 1, output
+    assert "`close`" in output
     assert len(bench.fake.creates) == 1
     assert_all_closed(bench)
 
+    bench.fake.set(release="")
+    assert bench.run("--tasks", 1).code == 0  # a new run is not affected
+    assert len(bench.fake.creates) == 2
 
-def test_session_that_closed_itself(bench):
-    """AC-3: it counts until the next call sees that it is closed, but at most to its limit."""
-    bench.make_run({i: {} for i in "abcde"})
-    folder = benchmark.Folder(bench.folder)
-    for name, hours, limit in (("s2", 5, 30.0), ("s3", 0.1, 20.0)):
-        bench.skipped = -hours * 3600
-        folder.event("session", session=name, limit_minutes=limit, commit="c0ffee")
-        folder.event("gpu", session=name, vm=f"bench-l4-{name}")
-    bench.skipped = 0
+
+def test_session_that_is_checked_late(bench):
+    """AC-3: a GPU that is still open counts in full, and one that has closed up to its limit."""
+    bench.make_run({i: {} for i in "abcde"}, gpu_minutes=0)
+    bench.add_session("s2", age=30, limit=20)
+    bench.fake.add_vm(bench.add_session("s3", age=30, limit=20))
+    bench.add_session("s4", age=6, limit=20)
     assert bench.run().code == 0
+    folder = benchmark.Folder(bench.folder)
     assert folder.unclosed() == []
-    minutes = [folder.sessions()[name].minutes for name in ("s2", "s3")]
-    assert minutes == [30.0, pytest.approx(6.0, abs=0.5)]
+    minutes = [folder.sessions()[name].minutes for name in ("s2", "s3", "s4")]
+    assert minutes == [20.0, pytest.approx(30.0, abs=0.5), pytest.approx(6.0, abs=0.5)]
     assert_nothing_opened(bench)
+    assert_all_closed(bench)
+
+
+@pytest.mark.parametrize("command", ["close", "timer", "run"])
+def test_vm_that_appears_after_closing(bench, command):
+    """AC-31, and AC-7 for the timer: all sessions are recorded as closed."""
+    bench.make_run({}, gpu_minutes=0)
+    vm = bench.add_session("s2", age=10, closed=1)
+    bench.fake.add_vm(vm)
+    if command == "run":
+        bench.fake.set(fail_service="")
+        assert bench.run().code == 1
+    else:
+        options = ["--session=s2"] if command == "timer" else []
+        assert call("close", bench.folder, *options).code == 0
+    assert bench.fake.leaked == [] and bench.fake.timers == []
+    minutes = benchmark.Folder(bench.folder).sessions()["s2"].minutes
+    assert minutes == pytest.approx(10, abs=0.5)
+
+
+def test_finished_run_without_the_list_of_the_account(bench):
+    """AC-31, for the check of `run`: a GPU could have appeared, although nothing is left to ask."""
+    bench.make_run({i: {} for i in "abcde"})
+    bench.fake.set(fault_list='{"http": 503}')
+    result = bench.run()
+    assert result.code == 2 and "Cannot list" in result.output
 
 
 def test_request_that_was_cut_short(bench):
-    """AC-6: Colab may still open a GPU for it, so the timer stays although the list is empty."""
-    bench.make_run({})
-    folder = benchmark.Folder(bench.folder)
-    folder.event("session", session="s2", limit_minutes=40.0, commit="c0ffee")
-    records = bench.folder / "sessions" / "s2" / "records"
-    records.mkdir(parents=True)
-    (records / "bench-l4-late.json").touch()
-    timer = bench.fake.root / "units" / "colab-serve-bench-s2-close.timer"
-    timer.touch()
+    """AC-7 and AC-31: Colab may still open a GPU for it, so the timer stays until the limit."""
+    bench.make_run({}, gpu_minutes=0)
+    vm = bench.add_session("s2", age=10, closed=1, request=True)
     assert call("close", bench.folder).code == 0
-    assert folder.unclosed() == [] and timer.exists()
+    assert bench.fake.timers == ["colab-serve-bench-s2-close"]
+    bench.fake.add_vm(vm)
+    assert call("close", bench.folder, "--session=s2").code == 0
+    assert bench.fake.leaked == [] and bench.fake.timers == []
 
-    bench.fake.add_vm("bench-l4-late")  # it appears, and the next run finds it
-    bench.fake.set(fail_service="")
-    assert bench.run().code == 1
-    assert bench.fake.leaked == [] and not timer.exists()
+    bench.add_session("s3", age=41, closed=1, request=True)
+    assert call("close", bench.folder).code == 0
+    assert bench.fake.timers == []
+
+
+@pytest.mark.parametrize("closed", [1, None])
+def test_close_without_the_list_of_the_account(bench, closed):
+    """AC-31"""
+    bench.make_run({}, gpu_minutes=0)
+    bench.add_session("s2", age=10, closed=closed)
+    bench.fake.set(fault_list='{"http": 503}')
+    result = call("close", bench.folder)
+    assert result.code == 3
+    assert "HTTP 503" in result.output
+    assert bench.fake.timers == ["colab-serve-bench-s2-close"]
 
 
 # --- Continuing -------------------------------------------------------------------------------
@@ -810,6 +938,21 @@ def test_continuing(bench):
     assert second["env"]["COLAB_SERVE_LLAMA_CPP_VERSION"] == "b100"
     assert [event["details"]["llama_cpp_version"] for event in bench.events("gpu")] == ["b100"] * 2
     assert_all_closed(bench)
+
+
+@pytest.mark.parametrize("obstacle", ["other GPU", "limit"])
+def test_refused_call_settles_nothing(bench, obstacle):
+    """AC-33"""
+    if obstacle == "other GPU":
+        bench.fake.add_vm(FOREIGN)
+    limit = 0.5 if obstacle == "limit" else 2
+    assert bench.run("--llama-cpp", "b100", max_cu=limit).code == 2
+    assert not (bench.folder / "run.json").exists()
+    if obstacle == "other GPU":
+        bench.fake.remove(f"server/{FOREIGN}")
+    result = bench.run("--llama-cpp", "b101", "--tasks", 1)
+    assert result.code == 0, result.output
+    assert json.loads((bench.folder / "run.json").read_text())["llama_cpp"] == "b101"
 
 
 def test_llama_cpp_of_the_first_call(bench):
@@ -905,10 +1048,38 @@ def test_wrong_setup(bench, wrong, message):
     """AC-16"""
     bench.fake.set(**wrong)
     result = bench.run()
-    assert result.code == 1
+    assert result.code == 1, result.output
     assert message in result.output
     assert message in bench.events("ended")[0]["reason"]
     assert bench.answers == []
+    assert len(bench.fake.creates) == 1
+    assert_all_closed(bench)
+
+
+def test_sampling_of_answers_that_end_at_once(bench):
+    """AC-29: it is read from finished work, but not from that of another request."""
+    params = {"seed": 31, "temperature": 1.0, "dry_multiplier": 0.8}  # no task has this seed
+    other = {"is_processing": True, "params": params}
+    bench.fake.set(slots_show="finished", other_slots=[other])
+    bench.write_part("abcde", ("content=i)]", "content=i)], seed=5"))
+    result = bench.run()
+    assert result.code == 0, result.output
+    assert bench.answered == sorted(bench.fake.asked) == list("abcde")
+    assert bench.events("sampling")[0]["params"]["dry_multiplier"] == 0.0
+    assert_all_closed(bench)
+
+
+@pytest.mark.parametrize("show", ["no parameters", "only another request"])
+def test_sampling_that_is_never_shown(bench, show):
+    """AC-29"""
+    if show == "no parameters":
+        bench.fake.set(slots_show=show)
+    else:
+        bench.fake.set(slots={"seed": 7})
+    result = bench.run()
+    assert result.code == 1, result.output
+    assert "sampling" in bench.events("ended")[0]["reason"]
+    assert bench.answers == [] and sorted(bench.fake.asked) == ["c", "d"]
     assert len(bench.fake.creates) == 1
     assert_all_closed(bench)
 
@@ -947,12 +1118,12 @@ def test_incomplete_answers_are_asked_again(bench):
 def test_gpu_that_is_replaced(bench, monkeypatch, change):
     """AC-20: colab-serve has another GPU, although the answer is complete; or it has none."""
     if change == "other GPU":
-        current_vm, others = benchmark.Runner.current_vm, ["bench-l4-other"]
+        active_gpu, others = benchmark.Runner.active_gpu, [{"session_name": "bench-l4-other"}]
 
         async def changed(self: Any) -> Any:
-            return others.pop() if others else await current_vm(self)
+            return others.pop() if others else await active_gpu(self)
 
-        monkeypatch.setattr(benchmark.Runner, "current_vm", changed)
+        monkeypatch.setattr(benchmark.Runner, "active_gpu", changed)
     else:
         bench.fake.set(replies={i: [{"hold": True}] for i in "dc"})
 
@@ -1080,7 +1251,7 @@ def test_report(bench):
     cut = {"kind": "cut", "session": "s1", "task": "e", "reason": "x"}
     asked = {"kind": "asked", "session": "s1"}
     events = [{**asked, "task": "e"}, cut, cut, cut, {**asked, "task": "f"}]
-    folder = bench.make_run(answers, ids="abcdefgh", events=events)
+    folder = bench.make_run(answers, ids="abcdefgh", balance_after=98.9, events=events)
 
     ungraded = call("report", folder)
     assert ungraded.code == 1
@@ -1113,8 +1284,8 @@ def test_report(bench):
         "First and last answer (UTC)": "2026-12-25T10:00, 2026-12-26T11:30",
         "colab-serve": "c0ffee",
         "GPU time": "20.0 minutes",
-        "Cost by the balance": "0.75 CU (of the whole account; may lag behind)",
-        "Cost at most": "1.00 CU (3.0 CU per hour)",
+        "Fall of the balance": "1.10 CU (of the whole account; may lag behind)",
+        "Cost that counts for the limit": "1.10 CU (at least 3.0 CU per hour)",
     }
     assert {name: rows.get(name) for name in expected} == expected
     assert "Estimate" not in result.output

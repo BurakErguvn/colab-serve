@@ -66,11 +66,12 @@ uv run python scripts/benchmark.py run --part coding --preset nemotron-cascade-3
 uv run python scripts/benchmark.py report <run folder> <other run folder>
 ```
 
-- **`--max-cu` is required.** It is the limit in compute units for the whole run folder, not for one command: repeating a command does not raise it. The limit is converted to time with 3.0 CU per hour, a little more than the highest rate we have seen on an L4 (2.77). The balance is checked as well.
+- **`--max-cu` is required.** It is the limit in compute units for the whole run folder, not for one command: repeating a command does not raise it. The limit is converted to time with 3.0 CU per hour, a little more than the highest rate we have seen on an L4 (2.77). The balance is read every 5 minutes as well, and whichever shows the higher cost counts, also when the run continues later.
 - **Running the same command again continues the run.** Answered tasks are not asked again. If a condition has changed, for example a prompt or the sampling, the command refuses to mix the answers.
 - **Only an L4 is used.** If Colab has none, the command asks again every 4 minutes, up to 15 times, and never falls back to a more expensive GPU.
 - **The GPU is closed when the run ends**, and the command checks that it is gone. A separate systemd timer and the service itself close it if the command crashes. The computer does not go to sleep during a run.
 - **Exit codes of `run`:** 0 all requested tasks are answered; 1 it stopped early, run it again to continue, or tasks had to be given up; 2 it refused to start; **3 it could not confirm that the GPU is closed.** After a 3, or if the computer lost power during a run, use `uv run python scripts/benchmark.py close <run folder>` or close the runtime at https://colab.research.google.com.
+- **`close` also ends a run that is still going**, even while it waits for a free GPU.
 - **Your normal colab-serve cannot start a GPU during a run,** because Colab gives an account one GPU at a time. The run does not start if any GPU is already open, and it never closes a GPU that it did not start.
 
 ## Publishing a result
