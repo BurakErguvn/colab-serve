@@ -235,7 +235,7 @@ uv run colab-serve stop --force-colab
 | Endpoint | Method | Description |
 | :--- | :---: | :--- |
 | `/health` | `GET` | Lightweight proxy & runtime state, and [how far a start has come](#following-a-start). Needs no API key |
-| `/admin/status` | `GET` | Active GPU, VRAM, slots, llama.cpp release, cold-start timings, and CU delta history |
+| `/admin/status` | `GET` | Active GPU, VRAM, slots, llama.cpp release, cold-start timings, CU delta history, and [speed and cache hits](#speed-and-prompt-cache) |
 | `/admin/prewarm` | `POST` | Starts a GPU before the first request, e.g. `{"agents": 8, "context": 65536}`. With more `agents` than an L4 has slots, a larger GPU is requested first. A GPU that is already running is kept |
 | `/admin/shutdown` | `POST` | Immediately tear down the active Colab VM |
 
@@ -267,6 +267,29 @@ While a GPU starts, `/health`, `/admin/status` and `colab-serve status` contain 
 | `cleaning_up` | Stops a VM that will not be used | short |
 
 The times are from a few starts with models of 15 to 20 GB. Larger models take longer.
+
+### Speed and Prompt Cache
+
+While a GPU runs, `colab-serve status` and `/admin/status` show in `active_session` what the slots are doing and how fast the last answers were:
+
+```json
+"slots": [
+  {"id": 0, "busy": true, "context_tokens": 32929, "cached_tokens": 11032, "processed_tokens": 222,
+   "generated_tokens": 21675, "tokens_per_second": 41.0}
+],
+"recent_requests": {"count": 2, "tokens_per_second": 33.3, "prompt_tokens_per_second": 305.5, "cache_hit_percent": 90.0}
+```
+
+- **`slots`** is the state at this moment. `tokens_per_second` is the average since the previous query, so run the command twice to see it. A slot that has generated far more tokens than you expect may be stuck in a loop. `slots` is `null` if the GPU does not answer within 2 seconds.
+- **`recent_requests`** summarizes the last 20 answers of this GPU. The speed is what a single request gets, not the total of all slots. `cache_hit_percent` is the part of the prompts that did not have to be read again. A low value makes long conversations slow.
+
+The log has one line for each answer. `first_token` includes waiting for a GPU:
+
+```text
+Request finished: generated=101 speed=50.0 tok/s prompt=11254 cached=98% first_token=3.2s
+```
+
+Asking for the status does not keep an idle GPU running.
 
 ### Streaming While a GPU Starts
 

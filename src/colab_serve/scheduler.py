@@ -8,6 +8,8 @@ import enum
 import logging
 import time
 import uuid
+from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Coroutine
 
@@ -35,6 +37,8 @@ TUNNEL_RETRY_DELAY_SECONDS = 5.0
 # How long a request that could not connect waits for the news that its tunnel has ended.
 TUNNEL_EXIT_WAIT_SECONDS = 2.0
 
+RECENT_REQUESTS = 20  # how many answers `recent_requests` in the status covers
+
 
 class RuntimeState(str, enum.Enum):
     STOPPED = "stopped"
@@ -52,6 +56,10 @@ class ActiveSession:
     tunnel: TunnelHandle
     started_at: float
     usage_at_start: UsageSnapshot | None = None
+    # What llama-server measured for the last answers, see ActiveLease.record_timings()
+    recent_timings: deque[dict[str, float]] = field(
+        default_factory=lambda: deque(maxlen=RECENT_REQUESTS)
+    )
 
 
 @dataclass
@@ -120,6 +128,30 @@ class _Startup:
         }
 
 
+def _ratio(pairs: Iterable[tuple[float, float]]) -> float | None:
+    """Divide the sum of the first numbers by the sum of the second ones."""
+    parts, wholes = map(sum, zip(*pairs))
+    return round(parts / wholes, 1) if wholes else None
+
+
+def _summarize_timings(timings: deque[dict[str, float]]) -> dict[str, Any] | None:
+    """Summarize the last answers; a speed is what one request saw, not the total of the GPU."""
+    if not timings:
+        return None
+    return {
+        "count": len(timings),
+        "tokens_per_second": _ratio(
+            (t["predicted_per_second"] * t["predicted_ms"], t["predicted_ms"]) for t in timings
+        ),
+        "prompt_tokens_per_second": _ratio(
+            (t["prompt_per_second"] * t["prompt_ms"], t["prompt_ms"]) for t in timings
+        ),
+        "cache_hit_percent": _ratio(
+            (100 * t["cache_n"], t["cache_n"] + t["prompt_n"]) for t in timings
+        ),
+    }
+
+
 class ActiveLease:
     """Async context manager holding a live reference to the active Colab runtime."""
 
@@ -158,6 +190,10 @@ class ActiveLease:
     def raise_if_shut_down(self) -> None:
         """Raise ColabDriverError if a shutdown has begun since this lease was acquired."""
         self._manager._raise_if_shut_down(self._epoch)
+
+    def record_timings(self, timings: dict[str, float]) -> None:
+        """Remember the `timings` of an answer for the session that gave it, even if it is over."""
+        self._session.recent_timings.append(timings)
 
     async def release(self) -> None:
         if not self._released:
@@ -1164,6 +1200,7 @@ class ColabRuntimeManager:
                 "llama_cpp_version": b.llama_cpp_version,
                 "tunnel_url": self._active.tunnel.base_url,
                 "uptime_sec": round(time.time() - self._active.started_at, 1),
+                "recent_requests": _summarize_timings(self._active.recent_timings),
             }
 
         starting = self._state == RuntimeState.STARTING and self._startup is not None

@@ -29,13 +29,26 @@ from colab_serve.models import (
     normalize_responses_payload,
     too_long_error,
 )
-from colab_serve.scheduler import ActiveLease, ColabRuntimeManager
+from colab_serve.scheduler import ActiveLease, ActiveSession, ColabRuntimeManager
 from colab_serve.tier_selector import largest_slot_ctx
 
 logger = logging.getLogger(__name__)
 
 _EVENT_END = re.compile(rb"\n\n|\r\n\r\n")
 _MAX_EVENT_BYTES = 1 << 20  # of a longer event, only the first line counts
+
+SLOTS_TIMEOUT_SECONDS = 2.0  # for the whole /slots request
+SLOTS_CACHE_SECONDS = 1.0  # how long its result is used again
+
+_TIMINGS = (
+    "cache_n",
+    "prompt_n",
+    "prompt_ms",
+    "prompt_per_second",
+    "predicted_n",
+    "predicted_ms",
+    "predicted_per_second",
+)
 
 
 class PrewarmRequest(BaseModel):
@@ -170,6 +183,128 @@ class _ResponsesTracker(_EventTracker):
             "error": {"code": code, "message": error["message"]},
         }
         return _named_event({"type": "response.failed", "response": response})
+
+
+def _number(value: Any) -> Any:
+    """Return a measured value, or None if it is not a number or cannot be right.
+
+    The upper limit is far beyond any real value; it keeps infinity out of the calculations.
+    """
+    return value if type(value) in (int, float) and 0 <= value < 1e15 else None
+
+
+class _TimingsReader(_EventTracker):
+    """Finds the last `timings` that llama-server adds to an answer, whatever the endpoint."""
+
+    timings: dict[str, float] | None = None
+
+    def read(self, data: bytes) -> None:
+        """Read the timings of a complete answer, or of the data of one event."""
+        if b'"timings"' not in data:
+            return  # nearly every event, so do not parse it
+        try:
+            found = json.loads(data)["timings"]
+            timings = {name: _number(found[name]) for name in _TIMINGS}
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return
+        if None not in timings.values():
+            self.timings = timings
+
+    def _ends_answer(self, event: bytes | bytearray) -> bool:
+        self.read(b"\n".join(_event_field(event, b"data")))
+        return False  # look at every event, because the last timings count
+
+
+def _log_timings(timings: dict[str, float], total_seconds: float) -> None:
+    prompt = timings["cache_n"] + timings["prompt_n"]
+    logger.info(
+        "Request finished: generated=%d speed=%.1f tok/s prompt=%d cached=%.0f%% first_token=%.1fs",
+        timings["predicted_n"],
+        timings["predicted_per_second"],
+        prompt,
+        100 * timings["cache_n"] / prompt if prompt else 0,
+        max(0.0, total_seconds - timings["predicted_ms"] / 1000),
+    )
+
+
+class _SlotsReader:
+    """Asks the llama-server of one session what its slots do.
+
+    It takes no lease, so that asking again and again does not keep the GPU running.
+    """
+
+    def __init__(self, session: ActiveSession, http_client: httpx.AsyncClient) -> None:
+        self.session = session
+        self._http_client = http_client
+        self._request: asyncio.Task[list[dict[str, Any]] | None] | None = None
+        self._finished_at = 0.0
+        # Of the last successful request: its time, and the task and token count by busy slot
+        self._previous: tuple[float, dict[Any, tuple[Any, Any]]] = (0.0, {})
+
+    async def read(self) -> list[dict[str, Any]] | None:
+        """Return the slots, or None if they are unknown. Calls at the same time share a request."""
+        if not self.session.tunnel.is_alive:
+            return None
+        now = asyncio.get_running_loop().time()
+        if self._request is None or (
+            self._request.done() and now - self._finished_at >= SLOTS_CACHE_SECONDS
+        ):
+            self._request = asyncio.create_task(self._ask(), name="colab-serve-slots")
+        return await asyncio.shield(self._request)
+
+    async def _ask(self) -> list[dict[str, Any]] | None:
+        try:
+            async with asyncio.timeout(SLOTS_TIMEOUT_SECONDS):
+                response = await self._http_client.get(
+                    f"{self.session.tunnel.base_url}/slots",
+                    # A forwarded request must not get this connection while it is being closed.
+                    headers={"Connection": "close"},
+                )
+            return self._describe(response.json()) if response.status_code == 200 else None
+        except Exception as exc:  # the rest of the status is still of use
+            logger.debug("Could not read the slots of llama-server: %r", exc)
+            return None
+        finally:
+            self._finished_at = asyncio.get_running_loop().time()
+
+    def _describe(self, slots: Any) -> list[dict[str, Any]] | None:
+        """Pick what the status shows. The rest may contain the text of prompts and answers."""
+        if not isinstance(slots, list) or not all(isinstance(slot, dict) for slot in slots):
+            return None
+        now = asyncio.get_running_loop().time()
+        before, previous = self._previous
+        current: dict[Any, tuple[Any, Any]] = {}
+        result = []
+        for slot in slots:
+            slot_id, task = _number(slot.get("id")), _number(slot.get("id_task"))
+            busy = slot.get("is_processing") is True
+            token = slot.get("next_token")  # an object, or a list with one
+            if isinstance(token, list):
+                token = token[0] if token else None
+            generated = _number(token.get("n_decoded")) if isinstance(token, dict) else None
+
+            speed = None
+            if busy and generated is not None and slot_id is not None and task is not None:
+                current[slot_id] = (task, generated)
+                old_task, old_generated = previous.get(slot_id, (None, 0))
+                # From 0, the time would include the processing of the prompt.
+                if task == old_task and 0 < old_generated <= generated and now > before:
+                    speed = round((generated - old_generated) / (now - before), 1)
+            result.append(
+                {
+                    "id": slot_id,
+                    "busy": busy,
+                    "context_tokens": _number(slot.get("n_prompt_tokens")) if busy else None,
+                    "cached_tokens": _number(slot.get("n_prompt_tokens_cache")) if busy else None,
+                    "processed_tokens": (
+                        _number(slot.get("n_prompt_tokens_processed")) if busy else None
+                    ),
+                    "generated_tokens": generated if busy else None,
+                    "tokens_per_second": speed,
+                }
+            )
+        self._previous = (now, current)
+        return result
 
 
 def _describe_failure(relay: asyncio.Task[Response | None]) -> dict[str, Any]:
@@ -379,6 +514,7 @@ def create_app(
         http_client: httpx.AsyncClient,
         endpoint_path: str,
         upstream_payload: dict[str, Any],
+        timings: _TimingsReader,
         output: asyncio.Queue[Any],
     ) -> Response | None:
         """Put the upstream response and all its chunks into `output`.
@@ -407,6 +543,7 @@ def create_app(
             try:
                 async for chunk in upstream_resp.aiter_bytes():
                     if chunk:
+                        timings.feed(chunk)
                         await output.put(chunk)
             except httpx.HTTPError as exc:
                 logger.warning("Upstream stream closed prematurely: %r", exc)
@@ -426,12 +563,15 @@ def create_app(
         http_client: httpx.AsyncClient,
         endpoint_path: str,
         upstream_payload: dict[str, Any],
+        timings: _TimingsReader,
     ) -> Response:
         """Forward a request without streaming: return the complete answer."""
         try:
             resp = await http_client.post(
                 f"{lease.base_url}{endpoint_path}", json=upstream_payload
             )
+            if resp.status_code < 400:
+                timings.read(resp.content)
             return Response(
                 content=resp.content,
                 status_code=resp.status_code,
@@ -472,16 +612,25 @@ def create_app(
         if (error := too_long_error(upstream_payload, estimated_ctx, cfg)) is not None:
             return JSONResponse(error, status_code=400)
 
+        loop = asyncio.get_running_loop()
+        arrived_at = loop.time()
         http_client: httpx.AsyncClient = request.app.state.http_client
         output: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
-        args = (http_client, endpoint_path, upstream_payload)
-        interval = 0.0
-        forward: Callable[[ActiveLease], Awaitable[Response | None]]
-        if upstream_payload.get("stream", False):
-            interval = cfg.sse_keepalive_seconds
-            forward = lambda lease: _relay_upstream(lease, *args, output)
-        else:
-            forward = lambda lease: _post_upstream(lease, *args)
+        reader = _TimingsReader()
+        args = (http_client, endpoint_path, upstream_payload, reader)
+        stream = upstream_payload.get("stream", False)
+        interval = cfg.sse_keepalive_seconds if stream else 0.0
+
+        async def forward(lease: ActiveLease) -> Response | None:
+            try:
+                if stream:
+                    return await _relay_upstream(lease, *args, output)
+                return await _post_upstream(lease, *args)
+            finally:  # the client may have left after the last event
+                if reader.timings is not None:
+                    lease.record_timings(reader.timings)
+                    _log_timings(reader.timings, loop.time() - arrived_at)
+
         relay = asyncio.create_task(_with_lease(estimated_ctx, forward), name="colab-serve-relay")
 
         def _finished(_: asyncio.Task[Response | None]) -> None:
@@ -510,7 +659,7 @@ def create_app(
 
         # Until the response starts. From then on, _RelayResponse listens.
         watch = asyncio.create_task(_cancel_if_client_leaves(), name="colab-serve-watch")
-        deadline = asyncio.get_running_loop().time() + interval if interval > 0 else None
+        deadline = loop.time() + interval if interval > 0 else None
         answer: httpx.Response | None = None
         try:
             answer = await _next_item(output, deadline)
@@ -612,9 +761,21 @@ def create_app(
             _ResponsesTracker(),
         )
 
+    slots_reader: _SlotsReader | None = None
+
     @app.get("/admin/status", dependencies=[Depends(verify_api_key)])
-    async def admin_status() -> dict[str, Any]:
-        return manager.get_status()
+    async def admin_status(request: Request) -> dict[str, Any]:
+        nonlocal slots_reader
+        session, slots = manager.active_session, None
+        if session is not None:
+            if slots_reader is None or slots_reader.session is not session:
+                slots_reader = _SlotsReader(session, request.app.state.http_client)
+            slots = await slots_reader.read()
+        status = manager.get_status()
+        if status["active_session"] is not None:
+            # Another session may have started in the meantime.
+            status["active_session"]["slots"] = slots if manager.active_session is session else None
+        return status
 
     @app.post("/admin/prewarm", dependencies=[Depends(verify_api_key)])
     async def admin_prewarm(body: PrewarmRequest) -> JSONResponse:
