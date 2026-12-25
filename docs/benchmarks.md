@@ -107,4 +107,6 @@ Measured in the same session, with the same settings and [Meta's `INT4-Q4_K` fil
 
 ## Adding a result
 
+Measure new quality scores with the [benchmark protocol](benchmark-protocol.md). The results above are older than the protocol and do not follow it in every point.
+
 Only add numbers from a live run. State the date, GPU, quant, slots and context, llama.cpp version, thinking level, number of samples, and what was not tested.
