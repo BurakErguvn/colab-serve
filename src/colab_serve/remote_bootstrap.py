@@ -587,13 +587,17 @@ def main() -> None:
         "/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin:"
         + os.environ.get("PATH", "")
     )
+    # The driver recognizes these three "Phase:" lines.
+    log("Phase: installing_llama_cpp")
     hw = detect_hardware()
     log(f"Detected hardware: {hw}")
     parallel, ctx_size, offload_engram = adapt_params_for_vram(
         hw["vram_mib"], REQ_PARALLEL, REQ_CTX, REQ_OFFLOAD_ENGRAM
     )
     server_bin = ensure_llama_server(hw["cuda_major"])
+    log("Phase: downloading_model")
     model_path, download_sec = download_model()
+    log("Phase: loading_model")
 
     env = os.environ.copy()
     lib_dirs = {str(server_bin.parent)}

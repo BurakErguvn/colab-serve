@@ -234,10 +234,39 @@ uv run colab-serve stop --force-colab
 
 | Endpoint | Method | Description |
 | :--- | :---: | :--- |
-| `/health` | `GET` | Lightweight proxy & runtime state |
+| `/health` | `GET` | Lightweight proxy & runtime state, and [how far a start has come](#following-a-start). Needs no API key |
 | `/admin/status` | `GET` | Active GPU, VRAM, slots, llama.cpp release, cold-start timings, and CU delta history |
 | `/admin/prewarm` | `POST` | Starts a GPU before the first request, e.g. `{"agents": 8, "context": 65536}`. With more `agents` than an L4 has slots, a larger GPU is requested first. A GPU that is already running is kept |
 | `/admin/shutdown` | `POST` | Immediately tear down the active Colab VM |
+
+### Following a Start
+
+While a GPU starts, `/health`, `/admin/status` and `colab-serve status` contain `startup_phase`. At all other times it is `null`.
+
+```json
+"startup_phase": {
+  "phase": "downloading_model",
+  "phase_seconds": 41.2,
+  "total_seconds": 95.0,
+  "tier": "A100",
+  "unavailable_tiers": ["L4"]
+}
+```
+
+`unavailable_tiers` lists the GPUs that Colab refused during this start. If `phase_seconds` is much higher than usual, the start is probably stuck:
+
+| `phase` | What happens | Usual time |
+| :--- | :--- | :--- |
+| `checking_sessions` | Looks for sessions left behind by an earlier run | short |
+| `allocating_vm` | Asks Colab for a GPU | about 40 s with the next phase; up to 3 minutes per GPU |
+| `connecting_vm` | Uploads the setup script and starts it | see above |
+| `installing_llama_cpp` | Installs llama.cpp | 10 s |
+| `downloading_model` | Downloads the model | 45–95 s |
+| `loading_model` | Loads the model into GPU memory | 10–35 s |
+| `opening_tunnel` | Opens the SSH tunnel, with retries | 5–20 s; up to 2 minutes with retries |
+| `cleaning_up` | Stops a VM that will not be used | short |
+
+The times are from a few starts with models of 15 to 20 GB. Larger models take longer.
 
 ### Streaming While a GPU Starts
 

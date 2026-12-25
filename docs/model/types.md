@@ -57,6 +57,7 @@ classDiagram
         +open_tunnel()
         +stop_session()
         +list_sessions()
+        +on_phase
     }
     class ColabCLIBackend
     class AuthInfo {
@@ -97,7 +98,7 @@ classDiagram
     ColabDriverError <|-- QuotaUnavailableError
 ```
 
-`RuntimeBackend` is everything the scheduler needs from Colab. `ColabCLIBackend` does it with real commands; tests use a fake that costs nothing. `QuotaUnavailableError` means that a GPU could not be allocated, so the scheduler tries the next one.
+`RuntimeBackend` is everything the scheduler needs from Colab. `ColabCLIBackend` does it with real commands; tests use a fake that costs nothing. `QuotaUnavailableError` means that a GPU could not be allocated, so the scheduler tries the next one. `on_phase` is set by the scheduler; the driver calls it when the VM script reports a new phase.
 
 `OrphanedSession` is a session that colab-serve started from this computer and that no running colab-serve process manages any more, for example after a crash. `tier` and `bootstrap` are empty if the session does not match the current settings or its start never finished; such a session is only stopped.
 

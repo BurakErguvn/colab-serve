@@ -538,6 +538,7 @@ def create_app(
             "version": __version__,
             "model_id": cfg.model_id,
             "runtime_state": status["state"],
+            "startup_phase": status["startup_phase"],
             "active_tier": active["tier"] if active else None,
             "in_flight": status["in_flight"],
             "queued": status["queued"],

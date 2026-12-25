@@ -16,6 +16,7 @@ import signal
 import socket
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -64,6 +65,12 @@ _PROJECT_REASONS = {
 }
 _NO_PERMISSION = {"PERMISSION_DENIED", "UNAUTHENTICATED", "HTTP 401", "HTTP 403"}
 _GPU_UNAVAILABLE = {"FAILED_PRECONDITION", "INVALID_ARGUMENT", "HTTP 400"}
+
+# Found anywhere in a line: progress bars end without a newline, so the next line sticks to them.
+_PHASE_REPORT = re.compile(
+    r"\[colab-serve\] Phase: (installing_llama_cpp|downloading_model|loading_model)"
+    r"(?![A-Za-z0-9_])"
+)
 
 _RUNTIME_NAME = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -195,6 +202,9 @@ class OrphanedSession:
 
 @runtime_checkable
 class RuntimeBackend(Protocol):
+    # Called in the event loop with (session_name, phase) when the VM script starts a new phase.
+    on_phase: Callable[[str, str], None] | None
+
     async def check_auth(self) -> AuthInfo: ...
     async def get_usage(self) -> UsageSnapshot: ...
     async def create_session(self, session_name: str, gpu: str, high_mem: bool) -> None: ...
@@ -323,6 +333,7 @@ class ColabCLIBackend:
         self._settings = settings
         self._records = _SessionRecords(Path(settings.state_dir))
         self._reported_runtimes: set[str] = set()
+        self.on_phase: Callable[[str, str], None] | None = None
 
     def _base_cmd(self) -> list[str]:
         cmd = [self._settings.colab_binary, "--auth", self._settings.colab_auth]
@@ -443,7 +454,11 @@ class ColabCLIBackend:
         *,
         timeout: float | None = None,
     ) -> tuple[int, str]:
-        """Run a colab CLI command while streaming stdout/stderr lines live to logger."""
+        """Run a colab CLI command for a session (`-s`) and pass its output on line by line.
+
+        Every line goes to the logger, and the phases that the VM script reports to `on_phase`.
+        """
+        session_name = args[args.index("-s") + 1]
         cmd = self._base_cmd() + args
         logger.debug("Running streaming command: %s", " ".join(cmd))
         proc = await asyncio.create_subprocess_exec(
@@ -460,7 +475,11 @@ class ColabCLIBackend:
                 raw = await proc.stdout.readline()
                 if not raw:
                     break
-                text = _redact(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if self.on_phase is not None:
+                    for phase in _PHASE_REPORT.findall(line):
+                        self.on_phase(session_name, phase)
+                text = _redact(line)
                 lines.append(text)
                 if text:
                     logger.info("[remote] %s", text)

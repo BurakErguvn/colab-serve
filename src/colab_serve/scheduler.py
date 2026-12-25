@@ -93,6 +93,33 @@ class _OwnedSession:
     stopped_at: float | None = None
 
 
+@dataclass(eq=False)
+class _Startup:
+    """How far a start has come. This is only reported: nothing waits for a phase."""
+
+    phase: str
+    tier: str | None
+    script_session: str | None = None  # the session whose VM script may report phases now
+    unavailable_tiers: list[str] = field(default_factory=list)
+    started_at: float = field(default_factory=time.monotonic)
+    phase_since: float = field(default_factory=time.monotonic)
+
+    def enter(self, phase: str, tier: str | None, script_session: str | None = None) -> None:
+        if (phase, tier) != (self.phase, self.tier):
+            self.phase_since = time.monotonic()
+        self.phase, self.tier, self.script_session = phase, tier, script_session
+
+    def as_dict(self) -> dict[str, Any]:
+        now = time.monotonic()
+        return {
+            "phase": self.phase,
+            "phase_seconds": round(now - self.phase_since, 1),
+            "total_seconds": round(now - self.started_at, 1),
+            "tier": self.tier,
+            "unavailable_tiers": list(self.unavailable_tiers),
+        }
+
+
 class ActiveLease:
     """Async context manager holding a live reference to the active Colab runtime."""
 
@@ -150,9 +177,11 @@ class ColabRuntimeManager:
     def __init__(self, settings: Settings, backend: RuntimeBackend) -> None:
         self._settings = settings
         self._backend = backend
+        backend.on_phase = self._on_script_phase
 
         self._lock = asyncio.Lock()
         self._state: RuntimeState = RuntimeState.STOPPED
+        self._startup: _Startup | None = None  # of the last start; current only in STARTING
         self._active: ActiveSession | None = None
         self._in_flight: int = 0
         self._last_activity: float = time.monotonic()
@@ -211,6 +240,24 @@ class ColabRuntimeManager:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
+
+    # --- Startup phases ----------------------------------------------------------------------
+
+    def _begin_starting(self, phase: str = "checking_sessions", tier: str | None = None) -> None:
+        self._state = RuntimeState.STARTING
+        self._startup = _Startup(phase, tier)
+
+    def _enter_phase(
+        self, phase: str, tier: str | None = None, script_session: str | None = None
+    ) -> None:
+        """Report what the running start does now; late steps of an earlier start are ignored."""
+        if self._startup is not None and asyncio.current_task() is self._transition_task:
+            self._startup.enter(phase, tier, script_session)
+
+    def _on_script_phase(self, session_name: str, phase: str) -> None:
+        startup = self._startup
+        if startup is not None and startup.script_session == session_name:
+            startup.enter(phase, startup.tier, session_name)
 
     # --- Session ownership -------------------------------------------------------------------
 
@@ -352,8 +399,9 @@ class ColabRuntimeManager:
                 self._begin_stop(self._owned[orphan.session_name])
 
         if best is not None and not requested:
+            assert best.tier is not None
             self._generation += 1
-            self._state = RuntimeState.STARTING
+            self._begin_starting("opening_tunnel", best.tier.name)
             self._transition_task = self._spawn(
                 self._run_adoption(self._generation), name="colab-serve-adopt"
             )
@@ -373,6 +421,7 @@ class ColabRuntimeManager:
         orphan = owned.orphan
         assert orphan is not None and orphan.tier is not None and orphan.bootstrap is not None
         logger.info("Reconnecting to orphaned Colab session %s...", owned.name)
+        self._enter_phase("opening_tunnel", orphan.tier.name)
         try:
             tunnel = await self._backend.open_tunnel(
                 owned.name,
@@ -423,6 +472,7 @@ class ColabRuntimeManager:
                 o.stop_task for o in self._owned.values() if o.orphan is not None and o.stop_task
             ]
             if stops:
+                self._enter_phase("cleaning_up")
                 await asyncio.wait(stops)
         return owned
 
@@ -714,7 +764,7 @@ class ColabRuntimeManager:
                 max_ctx = max((w.estimated_ctx for w in self._waiters), default=8192)
                 # Their number does not count: what exceeds the slots waits in llama-server.
                 desired_tier = self.select_tier_name(1, max_ctx)
-                self._state = RuntimeState.STARTING
+                self._begin_starting()
 
             logger.info(
                 "Cold-start burst settled: %d request(s), min_slot_ctx=%d -> target tier %s",
@@ -795,6 +845,7 @@ class ColabRuntimeManager:
                 tier.high_mem,
                 self._settings.effective_quant(tier),
             )
+            self._enter_phase("allocating_vm", tier_name)
             usage_before = await self._backend.get_usage()
             if gen != self._generation:
                 raise self._shutdown_error()
@@ -808,11 +859,15 @@ class ColabRuntimeManager:
             except QuotaUnavailableError as exc:
                 logger.warning("Tier %s unavailable (%s); trying fallback...", tier_name, exc)
                 self._mark_tier_quota_blocked(tier_name)
+                if self._startup is not None:
+                    self._startup.unavailable_tiers.append(tier_name)
                 last_err = exc
                 continue
 
             try:
+                self._enter_phase("connecting_vm", tier_name, script_session=session_name)
                 bootstrap = await self._backend.bootstrap_server(session_name, tier)
+                self._enter_phase("opening_tunnel", tier_name)
                 tunnel = await self._open_tunnel(
                     session_name, epoch, since=time.monotonic(), force=False
                 )
@@ -842,6 +897,7 @@ class ColabRuntimeManager:
                     "Cleaning up partially provisioned session %s after startup failure.",
                     session_name,
                 )
+                self._enter_phase("cleaning_up", tier_name)
                 await asyncio.wait([self._begin_stop(owned)])
                 raise
 
@@ -956,7 +1012,7 @@ class ColabRuntimeManager:
                     self._generation += 1
                     # Asked for ahead of any request, so it goes on even if every caller leaves.
                     self._prewarm_generation = self._generation
-                    self._state = RuntimeState.STARTING
+                    self._begin_starting()
                     self._transition_task = self._spawn(
                         self._run_prewarm(
                             self.select_tier_name(max(1, agents), context),
@@ -1110,10 +1166,12 @@ class ColabRuntimeManager:
                 "uptime_sec": round(time.time() - self._active.started_at, 1),
             }
 
+        starting = self._state == RuntimeState.STARTING and self._startup is not None
         profile = self._settings.model_profile
         ordered_tiers = sorted(self._settings.gpu_tiers.values(), key=lambda t: t.rank)
         return {
             "state": self._state.value,
+            "startup_phase": self._startup.as_dict() if starting else None,
             "preset": profile.preset_id,
             "model_id": self._settings.model_id,
             "hf_repo": self._settings.hf_repo,
