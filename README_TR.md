@@ -186,7 +186,7 @@ colab-serve çökerse ya da elektrik kesilirse Colab oturumu açık kalabilir. Y
 
 ### Düşünme Sınırı
 
-Düşünme varsayılan olarak **16.384 token** sonra durur; böylece sonsuz bir döngü bütün context'i doldurmak yerine birkaç dakikada biter. Model kısa bir kapanış cümlesi alır ve yanıtını yazar. `max_tokens` değişmez; düşünme ile yanıtın toplamını sınırlamayı sürdürür.
+Düşünme varsayılan olarak **16.384 token** sonra durur; böylece sonsuz bir döngü bütün context'i doldurmak yerine birkaç dakikada biter. Model kısa bir kapanış cümlesi alır ve yanıtını yazar. `max_tokens` değişmez; düşünme ile yanıtın toplamını sınırlamayı sürdürür, bu yüzden düşünme sınırından büyük olmalıdır. `examples/` içindeki dosyalar yanıta 4.096 token bırakır.
 
 - **Tek istek için:** `reasoning_budget` alanına token sayısını yazın. `-1` sınırı kaldırır, `0` düşünmeyi atlar. `max_thinking_tokens`, `thinking_budget_tokens`, `reasoning_budget_tokens` ve `thinking.budget_tokens` adları da çalışır.
 - **Bütün istekler için:** `COLAB_SERVE_DEFAULT_REASONING_BUDGET`; `-1` sınırsız demektir.

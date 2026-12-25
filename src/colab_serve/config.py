@@ -28,6 +28,7 @@ MODEL_FIELDS = (
     "enable_engram_offload",
     "enable_anti_loop",
     "default_reasoning_effort",
+    "default_reasoning_budget",
     "gpu_tiers",
     "llama_cpp_version",
 )

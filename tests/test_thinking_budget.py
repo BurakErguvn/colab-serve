@@ -5,14 +5,25 @@
 
 from __future__ import annotations
 
-import os
+import subprocess
+import sys
 from typing import Any
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
+from colab_serve import cli
 from colab_serve.config import Settings
 from colab_serve.models import normalize_chat_payload, normalize_completion_payload
+from colab_serve.service import systemd_unit_path
+from tests.test_environment_settings import (  # noqa: F401  (the first three are fixtures)
+    _nothing_given,
+    give,
+    install,
+    serve,
+    write_file,
+)
 from tests.test_sse_keepalive import CHAT_BODY, running
 
 BUDGET, MESSAGE = "reasoning_budget_tokens", "reasoning_budget_message"
@@ -20,14 +31,6 @@ BUDGET, MESSAGE = "reasoning_budget_tokens", "reasoning_budget_message"
 SENTENCE = "\n\nThinking limit reached. I will now give the final answer.\n"
 CODER = {"preset": "qwen3-coder-30b"}  # does not think
 GRAMMAR = {"grammar": 'root ::= "a"'}
-
-
-@pytest.fixture(autouse=True)
-def _nothing_given(tmp_path, monkeypatch):
-    for name in list(os.environ):
-        if name.upper().startswith("COLAB_SERVE_"):
-            monkeypatch.delenv(name)
-    monkeypatch.chdir(tmp_path)
 
 
 def sent(fields: dict[str, Any], default: int | None = -1, **settings: Any) -> dict[str, Any]:
@@ -194,6 +197,60 @@ def test_nothing_set():
     """AC-11"""
     upstream = sent({}, None)
     assert (upstream[BUDGET], upstream[MESSAGE]) == (16384, SENTENCE)
+
+
+# --- The setting and the commands -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("value", [2000, -1])
+def test_service_gets_the_setting(give, install, platform, value):  # noqa: F811
+    """AC-14"""
+    for source in ("environment", "dotenv"):
+        give(source, {"DEFAULT_REASONING_BUDGET": str(value)})
+        assert serve().default_reasoning_budget == value, source
+        assert install(platform).settings().default_reasoning_budget == value, source
+    give("environment", {})
+    assert install(platform).settings().default_reasoning_budget == 16384
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("own", ["3000", "0"])
+def test_given_file_wins_over_the_environment(give, install, platform, own):  # noqa: F811
+    """AC-14: also over a value of the environment that is wrong."""
+    write_file("given.env", {"DEFAULT_REASONING_BUDGET": "2000"})
+    give("environment", {"DEFAULT_REASONING_BUDGET": own})
+    service = install(platform, "--env-file", "given.env")
+    assert service.settings().default_reasoning_budget == 2000
+
+
+@pytest.mark.parametrize("value", ["0", "-2", "many"])
+def test_wrong_setting_does_not_stop_stop(give, capsys, monkeypatch, value):  # noqa: F811
+    """AC-14: only the commands that use the setting refuse a wrong value."""
+
+    def answer(url: str, **_: Any) -> httpx.Response:
+        return httpx.Response(200, json={}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", answer)  # a real colab-serve may be running here
+    monkeypatch.setattr(httpx, "post", answer)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **_: subprocess.CompletedProcess(cmd, 0))
+
+    def assert_refused(*command: str) -> None:
+        assert cli.main(command) == 1, command
+        assert "default_reasoning_budget" in capsys.readouterr().err.lower(), command
+        assert not systemd_unit_path().exists()
+
+    for source in ("environment", "dotenv"):
+        give(source, {"DEFAULT_REASONING_BUDGET": value})
+        for command in (["stop"], ["status"], ["presets"], ["service", "status"]):
+            assert cli.main(command) == 0, (source, command)
+            assert capsys.readouterr().err == "", (source, command)
+        for command in (["serve"], ["plan"], ["service", "install"]):
+            assert_refused(*command)
+    give("environment", {})
+    write_file("given.env", {"DEFAULT_REASONING_BUDGET": value})
+    assert_refused("service", "install", "--env-file", "given.env")
 
 
 # --- The closing sentence, and other fields -------------------------------------------------
