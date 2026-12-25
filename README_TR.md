@@ -235,7 +235,7 @@ uv run colab-serve stop --force-colab
 | Uç | Metod | Açıklama |
 | :--- | :---: | :--- |
 | `/health` | `GET` | Hafif proxy ve oturum durumu, ayrıca [açılışın hangi aşamada olduğu](#açılışı-izleme). API anahtarı istemez |
-| `/admin/status` | `GET` | Aktif GPU, VRAM, slotlar, llama.cpp sürümü, soğuk başlatma süreleri ve CU geçmişi |
+| `/admin/status` | `GET` | Aktif GPU, VRAM, slotlar, llama.cpp sürümü, soğuk başlatma süreleri, CU geçmişi, [hız ve önbellek isabeti](#hız-ve-istem-önbelleği) |
 | `/admin/prewarm` | `POST` | İlk istekten önce GPU açar, örneğin `{"agents": 8, "context": 65536}`. `agents`, L4'ün slotlarından çoksa önce daha büyük GPU istenir. Çalışan GPU olduğu gibi kalır |
 | `/admin/shutdown` | `POST` | Aktif Colab VM'ini anında kapat |
 
@@ -267,6 +267,29 @@ GPU açılırken `/health`, `/admin/status` ve `colab-serve status` çıktısın
 | `cleaning_up` | Kullanılmayacak makine durduruluyor | kısa |
 
 Süreler 15–20 GB'lık modellerle yapılan birkaç açılıştan alındı. Büyük modellerde uzar.
+
+### Hız ve İstem Önbelleği
+
+GPU çalışırken `colab-serve status` ve `/admin/status`, `active_session` içinde slotların ne yaptığını ve son yanıtların hızını gösterir:
+
+```json
+"slots": [
+  {"id": 0, "busy": true, "context_tokens": 32929, "cached_tokens": 11032, "processed_tokens": 222,
+   "generated_tokens": 21675, "tokens_per_second": 41.0}
+],
+"recent_requests": {"count": 2, "tokens_per_second": 33.3, "prompt_tokens_per_second": 305.5, "cache_hit_percent": 90.0}
+```
+
+- **`slots`** o anki durumdur. `tokens_per_second`, bir önceki sorgudan bu yana ortalamadır; görmek için komutu iki kez çalıştırın. Beklediğinizden çok daha fazla token üretmiş bir slot döngüye girmiş olabilir. GPU 2 saniyede yanıt vermezse `slots` `null` olur.
+- **`recent_requests`** bu GPU'nun son 20 yanıtını özetler. Hız, tek bir isteğin gördüğü hızdır; bütün slotların toplamı değildir. `cache_hit_percent`, istemlerin yeniden okunması gerekmeyen bölümüdür. Düşükse uzun konuşmalar yavaşlar.
+
+Günlükte her yanıt için bir satır bulunur. `first_token`, GPU'yu beklemeyi de içerir:
+
+```text
+Request finished: generated=101 speed=50.0 tok/s prompt=11254 cached=98% first_token=3.2s
+```
+
+Durum sorgusu boştaki GPU'yu açık tutmaz.
 
 ### GPU Açılırken Akış
 
