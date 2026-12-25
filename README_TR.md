@@ -231,7 +231,9 @@ uv run colab-serve stop --force-colab
 
 GPU'nun açılması dakikalar sürer. `"stream": true` ile gelen istekte, her 10 saniyelik sessizlikten sonra istemciye bir SSE yorumu (`: keepalive`) gider ve bağlantı zaman aşımına uğramaz. SSE istemcileri bu satırı atlar.
 
-İlk yorum yanıtı 200 koduyla başlatır. Bundan sonra GPU alınamazsa hata akışın içinde gelir: `data: {"error": {"message": "503 ...", "code": 503, ...}}`. OpenAI kütüphaneleri bu durumda akış okunurken `APIError` atar ve yeniden denemez; betikler hatayı orada yakalamalıdır. Yorumları kapatıp her zaman normal HTTP kodu almak için `COLAB_SERVE_SSE_KEEPALIVE_SECONDS=0` ayarını kullanın.
+İlk yorum yanıtı 200 koduyla başlatır. Bundan sonra GPU alınamazsa hata akışın içinde gelir: `data: {"error": {"message": "503 ...", "code": 503, ...}}`. OpenAI kütüphaneleri bu durumda akış okunurken `APIError` atar ve yeniden denemez; betikler hatayı orada yakalamalıdır. `COLAB_SERVE_SSE_KEEPALIVE_SECONDS=0` yorumları kapatır; o zaman yanıt başlamadan önceki hatalar her zaman normal HTTP koduyla gelir.
+
+GPU bağlantısı yanıtın ortasında koparsa akış aynı türde, `502` kodlu bir hata olayıyla biter. O ana kadar gelen bölüm eksiktir. colab-serve isteği yeniden göndermez, ama bazı istemciler bunu kendiliğinden yapar.
 
 ### İstemci Bağlantıyı Kapatınca
 

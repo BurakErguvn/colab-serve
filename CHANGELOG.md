@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The settings `COLAB_SERVE_PROMOTE_QUEUE_THRESHOLD` and `COLAB_SERVE_DRAIN_TIMEOUT_SECONDS`, and the state `promoting` in `/health` and `/admin/status`. If the settings are still in your `.env`, they have no effect.
 
 ### Fixed
+- **A streamed answer that is cut off no longer looks complete** ([#46](https://github.com/BurakErguvn/colab-serve/issues/46)). If the connection to the GPU was lost in the middle of an answer, the stream just ended. The client now gets an error event with code `502` inside the stream. colab-serve does not send the request again, but some clients do this by themselves.
 - **`qwen3-coder-30b`, `glm-4.7-flash`, `gemma-4-31b` and `gemma-4-12b` asked for a file that does not exist** ([#37](https://github.com/BurakErguvn/colab-serve/issues/37)): `UD-Q4_K_M` instead of `Q4_K_M`. A GPU was started, and then the download failed.
 - Only the model itself is downloaded if a repo also contains draft models or image encoders whose names match the quant.
 - **Installing llama.cpp on the GPU machine is more robust** ([#14](https://github.com/BurakErguvn/colab-serve/issues/14)). A release whose files are still being uploaded is skipped, the SHA-256 of the downloaded files is checked, and a download that stalls for 60 seconds no longer keeps the GPU running. If the installation fails, the error names the release and the file.
