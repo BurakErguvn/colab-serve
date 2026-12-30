@@ -26,6 +26,14 @@ jobs:
       - name: Sync dependencies
         run: uv sync --extra dev
 
+      # The tests of the sandbox for benchmark code need it. Ubuntu does not let it create user
+      # namespaces by default.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Run pytest
         run: uv run pytest -v
 

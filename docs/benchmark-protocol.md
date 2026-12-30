@@ -2,7 +2,7 @@
 
 The rules by which we compare models, so that every model is measured in the same way. Results are in [benchmarks.md](benchmarks.md). `scripts/benchmark.py` follows these rules.
 
-There are five parts: coding ([#32](https://github.com/BurakErguvn/colab-serve/issues/32)), research ([#33](https://github.com/BurakErguvn/colab-serve/issues/33)), writing ([#34](https://github.com/BurakErguvn/colab-serve/issues/34)), creativity ([#35](https://github.com/BurakErguvn/colab-serve/issues/35)), and quantum physics and programming ([#36](https://github.com/BurakErguvn/colab-serve/issues/36)). Their tasks and graders are added one by one.
+There are five parts: coding ([#32](https://github.com/BurakErguvn/colab-serve/issues/32)), research ([#33](https://github.com/BurakErguvn/colab-serve/issues/33)), writing ([#34](https://github.com/BurakErguvn/colab-serve/issues/34)), creativity ([#35](https://github.com/BurakErguvn/colab-serve/issues/35)), and quantum physics and programming ([#36](https://github.com/BurakErguvn/colab-serve/issues/36)). Their tasks and graders are added one by one; [coding](#coding) is ready.
 
 ## Conditions
 
@@ -33,7 +33,7 @@ There are five parts: coding ([#32](https://github.com/BurakErguvn/colab-serve/i
 ## Grading and statistics
 
 - Grading is a separate step after the GPU is closed.
-- **Code written by a model runs only in a sandbox:** without network, without access to the home directory, and with limits for memory, time and the number of processes. If the sandbox cannot be set up, grading stops. The coding part will bring this sandbox.
+- **Code written by a model runs only in a sandbox:** without network, without access to the home directory, and with limits for memory, time and the number of processes. If the sandbox cannot be set up, grading stops. The expected answers never enter the sandbox: the grader compares the results outside, so code cannot declare itself correct.
 - **Right or wrong:** the score has a 95% Wilson interval. Two models are compared only on the tasks that both answered, with an exact two-sided McNemar test.
 - **Scores that are numbers:** the interval comes from a bootstrap over the tasks (10,000 samples), and two models are compared with a paired sign-flip test.
 - **We write that two models differ only if p < 0.05.** If a table compares k pairs, the threshold is 0.05/k. With 100 tasks, a difference of less than about 15 points usually cannot be shown.
@@ -49,15 +49,34 @@ Every full run starts with a pilot: the first 20 tasks, the same 20 for every mo
 
 The answers of the pilot count towards the full run, because the tasks were not chosen by their results. If the tasks, the prompt or the token limit change after the pilot, a new run begins.
 
+## Coding
+
+| | `coding` | `coding_quick` |
+|---|---|---|
+| Purpose | Separates the models | Quick check that a model writes working code |
+| Tasks | 75 hard tasks from [LiveCodeBench](https://github.com/LiveCodeBench/LiveCodeBench), January to April 2025 | The 164 tasks of [HumanEval+](https://github.com/evalplus/evalplus) v0.1.10 |
+| Token limit | 24,576: the thinking limit plus 8,192 for the answer | 10,000 |
+| Correct if | The program passes all public and hidden tests, with 6 seconds for each | The function returns the same as the reference solution for all base and extra inputs |
+
+- **Five of the 80 hard tasks are left out** (`abc396_e`, `abc397_d`, `arc190_a`, `arc191_c`, `arc195_c`). They accept several correct answers, but their tests know only one.
+- **The models may know the tasks.** All of them are public and older than the models. There are no tasks from after the knowledge cutoff, so we cannot measure how much this helps. Read the scores as a comparison between models, not as their ability to solve new problems.
+- **Do not compare `coding` with published LiveCodeBench scores.** We use only hard tasks, one answer each, quantized models and a thinking limit. The choice of tasks alone matters a lot: one published model solves 76% of the 175 tasks in the same file, but 59% of our 75.
+- **Answers can use only the Python standard library.** The prompt, which is that of LiveCodeBench, does not say so, and the grader of LiveCodeBench also accepts numpy. After grading, count the answers that failed because of this and report them with the result.
+- **The older HumanEval+ results** in [benchmarks.md](benchmarks.md) used the same tasks, prompt, token limit and rules, but another seed, order and llama.cpp release. They are a rough reference. To say that a model is better than Qwen4, run Qwen4 with this protocol as well.
+- **`check` tests the grader itself** with solutions whose result is known, before any GPU is used. For `coding` these are published answers of other models with the verdict of the official grader, for `coding_quick` the reference solutions and functions that return nothing. At least 98% of each kind must be judged as expected.
+
 ## Running it
 
-This needs Linux with systemd and a working colab-serve setup (`colab-serve check`). Grading and reports work everywhere.
+A run needs Linux with systemd and a working colab-serve setup (`colab-serve check`). Reports work everywhere. Grading the coding parts, and `check`, need Linux with [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) and `/usr/bin/python3`. Grade runs that you want to compare on the same computer: another Python version counts as another grader.
 
 ```bash
 export COLAB_SERVE_GOOGLE_CLOUD_PROJECT=<your project ID>
 
+# Test the grader; this does not start a GPU
+uv run python scripts/benchmark.py check --part coding
+
 # Pilot, then its report with an estimate for the rest
-uv run python scripts/benchmark.py run --part coding --preset nemotron-cascade-3-30b --max-cu 1 --tasks 20
+uv run python scripts/benchmark.py run --part coding --preset nemotron-cascade-3-30b --max-cu 3.5 --tasks 20
 uv run python scripts/benchmark.py grade <run folder>
 uv run python scripts/benchmark.py report <run folder>
 

@@ -4,7 +4,7 @@ Results of the models that we have run live on Colab GPUs. Every number was meas
 
 | Model | GPU | Quant | Speed, 1 request | HumanEval+ | Cost |
 |---|---|---|---|---|---|
-| [Qwen4-35B-A3B](#qwen4-35b-a3b) | L4 | `UD-IQ4_XS` | 42 tok/s | 91% (thinking `high`) | about 2.7 CU/hour |
+| [Qwen4-35B-A3B](#qwen4-35b-a3b) | L4 | `UD-IQ4_XS` | 55-61 tok/s | 91% (thinking `high`) | about 2.7 CU/hour |
 | [Nemotron Cascade 3 30B](#nemotron-cascade-3-30b) | L4 | `IQ4_XS` | 84 tok/s | not measured | not measured |
 | [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | L4 | `INT4-Q4_K` | 16 tok/s | not measured | not measured |
 
@@ -36,7 +36,7 @@ These are the settings with which colab-serve starts this model on L4 by default
 
 ### Speed
 
-Measured on 2026-12-23 with llama.cpp b13649, thinking `high` and the defaults of that day, which included the repetition penalty. These speeds have not been measured again without it. MTP is speculative decoding; colab-serve does not turn it on.
+Measured on 2026-12-23 with llama.cpp b13649, thinking `high` and the defaults of that day, which included the repetition penalty. The tables have not been measured again without it. MTP is speculative decoding; colab-serve does not turn it on.
 
 One request at a time, 2 slots of 64K. Short prompts: average of three answers, 45-82 prompt tokens and 600 generated tokens each. Long prompt: one answer, 200 generated tokens.
 
@@ -48,6 +48,8 @@ One request at a time, 2 slots of 64K. Short prompts: average of three answers, 
 | 3 | 47.8 tok/s | not measured |
 
 The first token arrived after 0.3-1 s for short prompts and after 8 s for 17K tokens.
+
+Through colab-serve without the penalty, which is the default now (2026-12-30, llama.cpp b13813): 55-61 tok/s for one request and 33-39 tok/s for each of two, in a short session with Claude Code and Codex. The answers had 31 to 1,855 tokens and the prompts up to 15K. New prompt text was read at about 490 tok/s.
 
 Several requests at the same time, with MTP depth 3, 4 slots of 32K and a `q4_0` KV cache. One run per row, short prompts, 600 generated tokens each:
 

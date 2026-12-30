@@ -258,7 +258,7 @@ While a GPU starts, `/health`, `/admin/status` and `colab-serve status` contain 
 | `phase` | What happens | Usual time |
 | :--- | :--- | :--- |
 | `checking_sessions` | Looks for sessions left behind by an earlier run | short |
-| `allocating_vm` | Asks Colab for a GPU | about 40 s with the next phase; up to 3 minutes per GPU |
+| `allocating_vm` | Asks Colab for a GPU | 40–75 s with the next phase; up to 3 minutes per GPU |
 | `connecting_vm` | Uploads the setup script and starts it | see above |
 | `installing_llama_cpp` | Installs llama.cpp | 10 s |
 | `downloading_model` | Downloads the model | 45–95 s |
