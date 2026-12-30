@@ -11,6 +11,7 @@ import contextlib
 import http.server
 import json
 import math
+import multiprocessing
 import os
 import pwd
 import secrets
@@ -178,9 +179,27 @@ finally:
     assert execute("import time; time.sleep(1000)", seconds=3.0).problem == "timeout"
     assert time.monotonic() - began < 30
 
-    codes = "bytearray(8 << 30)\nprint(1)", code + "print(1)", "while True: print(1)"
+    # Memory that does not count as address space.
+    memory = """
+import os
+fd, written = os.memfd_create("x"), 0
+try:
+    while written < 300:
+        written += os.write(fd, bytes(1 << 20)) >> 20
+finally:
+    print(written)
+"""
+    outcome = execute(memory)
+    assert "File too large" in outcome.problem and int(outcome.output) == 64
+
+    files = "files = []\ntry:\n    while len(files) < 200: files.append(open('/dev/null'))\n"
+    files += "finally: print(len(files))"
+    outcome = execute(files)
+    assert "Too many open files" in outcome.problem and 32 < int(outcome.output) < 64
+
+    codes = "bytearray(8 << 30)\nprint(1)", code + "print(1)", "while True: print(1)", memory, files
     (task,) = tasks_of(coding, tmp_path, problem())
-    assert verdicts(coding, task, *codes) == [False] * 3
+    assert verdicts(coding, task, *codes) == [False] * 5
 
 
 @pytest.mark.parametrize("stream", ["stdout", "stderr"])
@@ -523,23 +542,134 @@ def test_results_that_cannot_leave(tmp_path, recursion_limit):
     assert verdicts(quick, task, *codes) == [False, False, False, True]
 
 
+# Writes a line to where the results go, and ends.
+FORGE = """
+import os
+def f(n):
+    line = (LINE).encode() + b"\\n"
+    for fd in range(3, 64):
+        try:
+            rest = line
+            while rest:
+                rest = rest[os.write(fd, rest):]
+        except OSError:
+            pass
+    os._exit(0)
+"""
+
+
+def forge(value: str) -> str:
+    """Code that sends this as the value of the result; `value` is an expression for JSON text."""
+    return FORGE.replace("LINE", f"'[\"result\", 0.0, ' + {value} + ']'")
+
+
 @pytest.mark.parametrize(
-    "line",
+    "value",
     [
+        '{"a": 1}',
+        "[]",
+        "[1, 2]",
+        '["list", 5]',
+        '["os.system", "ls"]',
+        '["set", [["list", []]]]',
+        '["set", [1, 1]]',
+        '["dict", [[1, 1], [1, 2]]]',
+        '["dict", [1]]',
+        '["int", 5]',
+        '["int", "0x5"]',
+        '["bytes", "FF"]',
+        '["complex", [1, 2]]',
+        "9223372036854775808",
+        "1" + "0" * 5000,
+        "1, 1",
         "[" * 100_000,
-        '["result", 0.0, ["set", [["list", []]]]]',
-        '["result", 0.0, ["int", 5]]',
-        '["result", 0.0, ["os.system", "ls"]]',
-        '["result", 0.0, []]',
-        '["result", 0.0, {}, 1]',
-        '["error", "not a name"]',
-        '["result", 0.0, 1' + "0" * 5000 + "]",
-        "\udcff",
     ],
 )
-def test_forged_results(line):
-    """AC-18: what the code itself sends must not end the grading."""
-    code = f"import os\nos.write(3, {(line + chr(10)).encode(errors='surrogateescape')!r})"
-    code += "\ndef f(): return 1"
-    outcome = execute(code, function="f", calls=("[]",))
-    assert outcome.problem == "unreadable result"
+def test_forged_results(value):
+    """AC-25: only what the sandbox itself would send is a result."""
+    assert execute(forge(repr("5")), function="f", calls=("[1]",)).values == [5]
+    outcome = execute(forge(repr(value)), function="f", calls=("[1]",))
+    assert (outcome.problem, outcome.values) == ("unreadable result", [])
+
+
+def in_a_process(function: Any, seconds: float) -> Any:
+    """Call a function that may hang where no signal and no timeout reaches it."""
+    context = multiprocessing.get_context("fork")
+    receiver, sender = context.Pipe(duplex=False)
+    process = context.Process(target=lambda: sender.send(function()))
+    process.start()
+    try:
+        assert receiver.poll(seconds), f"nothing after {seconds} seconds"
+        return receiver.recv()
+    finally:
+        process.kill()
+        process.join()
+
+
+def same_hash(count: int) -> str:
+    """Integers as the sandbox sends them; all multiples of this number have the same hash."""
+    return f"""'["int","' + hex((2 ** 61 - 1) * n) + '"]' for n in range(5, {count + 5})"""
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("""'{"a": 1}'""", '{"a": 1}'),
+        ("""'{"a": ' * 1100 + "1" + "}" * 1100""", "1"),
+        ("""'["list", [' * 51 + "]]" * 51""", "[" * 51 + "]" * 51),
+        ("""'["list", 5]'""", "5"),
+        (f"""'["set", [' + ",".join({same_hash(500_000)}) + "]]\"""", "[]"),
+        # More would not fit into 16 MiB.
+        (f"""'["dict", [[' + ",0],[".join({same_hash(400_000)}) + ",0]]]\"""", "{}"),
+    ],
+    ids=["dict", "deep dict", "deep list", "no list", "set", "large dict"],
+)
+def test_forged_results_do_not_stop_the_grading(tmp_path, value, expected):
+    """AC-25"""
+    (task,) = tasks_of(coding, tmp_path, problem(public=[("1", expected)], function="f"))
+    (other,) = tasks_of(coding, tmp_path, problem(public=[("1", "1")], function="f"))
+    answers = [(task, forge(value)), (other, "def f(n): return n")]
+    items = [(task, {"text": f"```\n{code}\n```"}) for task, code in answers]
+    forged, right = in_a_process(lambda: coding.grade(items), 10.0)
+    assert forged == {"correct": False, "detail": "test 1 of 1: unreadable result"}
+    assert right["correct"] is True
+
+
+@pytest.mark.parametrize(
+    "code, expected",
+    [
+        (
+            "def f(n):\n    n = []\n    for _ in range(49): n = [n]\n    return n",
+            "[" * 50 + "]" * 50,
+        ),
+        (
+            "def f(n): return {str(i): i for i in range(1000)}",
+            json.dumps({str(i): i for i in range(1000)}),
+        ),
+    ],
+    ids=["list", "dict"],
+)
+def test_large_results(tmp_path, code, expected):
+    """AC-25: as deep and as large as allowed"""
+    (task,) = tasks_of(coding, tmp_path, problem(public=[("1", expected)], function="f"))
+    assert verdicts(coding, task, code) == [True]
+
+
+def test_subclasses_with_methods_of_their_own():
+    """AC-18"""
+    code = """
+class Int(int):
+    __abs__ = __int__ = __index__ = __lt__ = lambda *args: 0
+class Complex(complex):
+    real = imag = property(lambda self: 0.0)
+def f(n): return [Int(7), Int(2 ** 70), Complex(1, 2)][n]
+"""
+    outcome = execute(code, function="f", calls=("[0]", "[1]", "[2]"))
+    assert outcome.values == [7, 2**70, 1 + 2j], outcome.problem
+
+
+def test_only_the_channel_is_open():
+    """AC-12: no other file of the sandbox is left open for a function."""
+    code = "import os\nis_open = lambda fd: os.path.exists(f'/proc/self/fd/{fd}')\n"
+    code += "def f(): return list(filter(is_open, range(64)))"
+    assert execute(code, function="f", calls=("[]",)).values == [[0, 1, 2, 3]]

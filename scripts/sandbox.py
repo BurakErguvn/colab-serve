@@ -30,8 +30,13 @@ PYTHON = "/usr/bin/python3"
 MEMORY_BYTES = 4 << 30  # address space of each process
 PROCESSES = 32  # together with threads, in one sandbox
 TMP_BYTES = 64 << 20
+FILE_BYTES = 64 << 20  # of each file, also of those that exist only in memory
+OPEN_FILES = 64  # of each process
 OUTPUT_BYTES = 16 << 20  # unless a job says otherwise
 TIMEOUT = "timeout"
+# Of the results of a function. Members with the same hash would take quadratic time.
+MAX_DEPTH = 50
+MAX_MEMBERS = 1000  # of each set or dict
 
 # From linux/fcntl.h: not every build of Python has them. Against further seals, and against
 # shrinking, growing and writing.
@@ -48,9 +53,10 @@ def encode(value):
     if value is None or isinstance(value, (bool, str, float)):
         return value
     if isinstance(value, int):
+        value = int.__int__(value)
         return value if abs(value) < 1 << 63 else ["int", hex(value)]
     if isinstance(value, complex):
-        return ["complex", [value.real, value.imag]]
+        return ["complex", [complex.real.__get__(value), complex.imag.__get__(value)]]
     if isinstance(value, bytes):
         return ["bytes", bytes.hex(value)]
     for kind in (list, tuple, set, frozenset):
@@ -59,6 +65,14 @@ def encode(value):
     if isinstance(value, dict):
         return ["dict", [[encode(k), encode(v)] for k, v in dict.items(value)]]
     raise TypeError("cannot return a " + type(value).__name__)
+
+def set_limit(kind, value, needed=False):
+    hard = resource.getrlimit(kind)[1]
+    if hard != resource.RLIM_INFINITY and hard < value:
+        if needed:
+            sys.exit(f"a limit of this computer is too low: {needed} {hard}, needed {value}")
+        value = hard
+    resource.setrlimit(kind, (value, value))
 
 def thread_failed(args, show=threading.excepthook):
     if args.exc_type is not SystemExit:
@@ -78,6 +92,7 @@ def call_function(job, space):
     null = os.open("/dev/null", os.O_RDWR)
     os.dup2(null, 1)
     os.dup2(null, 2)
+    os.close(null)
     def send(*row):
         results.write(json.dumps(row).encode() + b"\n")
         results.flush()
@@ -99,12 +114,11 @@ ready, job = map(int, sys.argv[1:])
 sys.argv = ["solution.py"]
 with open(job, "rb") as file:
     job = json.load(file)
-for limit, value in (
-    (resource.RLIMIT_AS, MEMORY_BYTES),
-    (resource.RLIMIT_NPROC, PROCESSES),
-    (resource.RLIMIT_CORE, 1),  # 0 would still start a program of the host that collects dumps
-):
-    resource.setrlimit(limit, (value, value))
+set_limit(resource.RLIMIT_AS, MEMORY_BYTES, needed="address space")
+set_limit(resource.RLIMIT_NPROC, PROCESSES, needed="processes")
+set_limit(resource.RLIMIT_FSIZE, FILE_BYTES)
+set_limit(resource.RLIMIT_NOFILE, OPEN_FILES)
+set_limit(resource.RLIMIT_CORE, 1)  # 0 would still start a program of the host that collects dumps
 threading.excepthook = thread_failed
 site.setquit()  # exit() and quit(), which -S leaves out together with the installed packages
 module = sys.modules[job["module"]] = types.ModuleType(job["module"])
@@ -113,7 +127,9 @@ os.close(ready)
 if job["function"]:
     call_function(job, module.__dict__)
 load(job, module.__dict__)
-'''.replace("MEMORY_BYTES", str(MEMORY_BYTES)).replace("PROCESSES", str(PROCESSES))
+'''
+for _name in ("MEMORY_BYTES", "PROCESSES", "FILE_BYTES", "OPEN_FILES"):
+    RUNNER = RUNNER.replace(_name, str(globals()[_name]))
 
 
 class SandboxError(Exception):
@@ -263,24 +279,36 @@ async def _communicate(
     return code, problem, output, errors
 
 
-def decode(value: Any) -> Any:
-    """The opposite of `encode` in the runner."""
-    if not isinstance(value, list):
+def decode(value: Any, depth: int = 1) -> Any:
+    """The opposite of `encode` in the runner, for what `encode` produces and nothing else."""
+    if value is None or isinstance(value, (bool, str, float)):
         return value
-    kind, data = value
-    match kind:
-        case "int":
-            return int(data, 16)
-        case "complex":
-            return complex(*data)
-        case "bytes":
-            return bytes.fromhex(data)
-        case "list" | "tuple" | "set" | "frozenset":
-            make = {"list": list, "tuple": tuple, "set": set, "frozenset": frozenset}[kind]
-            return make([decode(item) for item in data])
-        case "dict":
-            return {decode(k): decode(v) for k, v in data}
-    raise ValueError(f"unknown type {kind}")
+    if isinstance(value, int) and abs(value) < 1 << 63:
+        return value
+    match value:
+        case ["int", str(digits)]:
+            number = int(digits, 16)
+            if abs(number) >= 1 << 63 and digits == hex(number):
+                return number
+        case ["complex", [float(real), float(imaginary)]]:
+            return complex(real, imaginary)
+        case ["bytes", str(digits)]:
+            data = bytes.fromhex(digits)
+            if digits == data.hex():
+                return data
+        case ["list" | "tuple" as kind, list(items)] if depth <= MAX_DEPTH:
+            members = [decode(item, depth + 1) for item in items]
+            return members if kind == "list" else tuple(members)
+        case ["set" | "frozenset" | "dict" as kind, list(items)] if (
+            depth <= MAX_DEPTH and len(items) <= MAX_MEMBERS
+        ):
+            if kind == "dict":
+                made = {decode(k, depth + 1): decode(v, depth + 1) for k, v in items}
+            else:
+                made = (set if kind == "set" else frozenset)(decode(i, depth + 1) for i in items)
+            if len(made) == len(items):
+                return made
+    raise ValueError("not a value that the runner sends")
 
 
 def read_results(output: bytes, calls: int, problem: str) -> Outcome:

@@ -133,15 +133,23 @@ def extract_code(answer: str) -> str | None:
 
 def same_output(output: str, expected: str) -> bool:
     """Compare line by line. Numbers may be written in another way, but are not rounded."""
-    lines, expected_lines = output.strip().split("\n"), expected.strip().split("\n")
-    return len(lines) == len(expected_lines) and all(map(same_line, lines, expected_lines))
+    output, expected = output.strip(), expected.strip()
+    # Before they are split: the output can be long enough to fill the memory with its pieces.
+    if output.count("\n") != expected.count("\n"):
+        return False
+    return all(map(same_line, output.split("\n"), expected.split("\n")))
 
 
 def same_line(line: str, expected: str) -> bool:
-    if line.strip() == expected.strip():
+    line, expected = line.strip(), expected.strip()
+    if line == expected:
         return True
+    expected_parts = expected.split()
+    parts = line.split(maxsplit=len(expected_parts))
+    if len(parts) != len(expected_parts):
+        return False
     try:
-        return list(map(Decimal, line.split())) == list(map(Decimal, expected.split()))
+        return all(Decimal(a) == Decimal(b) for a, b in zip(parts, expected_parts))
     except InvalidOperation:
         return False
 

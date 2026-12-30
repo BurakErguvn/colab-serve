@@ -12,7 +12,11 @@ import hashlib
 import json
 import os
 import pickle
+import resource
+import subprocess
 import sys
+import tracemalloc
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -193,6 +197,22 @@ def test_comparison(tmp_path, monkeypatch, function, expected, got, correct):
     assert verdicts(coding, task, "anything") == [correct]
 
 
+@pytest.mark.parametrize("piece", ["0 ", "0\n"])
+def test_long_output_does_not_fill_the_memory(monkeypatch, piece):
+    """AC-5: 8 million numbers where one is expected"""
+    converted = []
+    monkeypatch.setattr(coding, "Decimal", converted.append)
+    output = piece * 8_000_000
+    tracemalloc.start()
+    try:
+        assert coding.same_output(output, "1") is False
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert converted == []
+    assert peak < 64 << 20
+
+
 @pytest.mark.parametrize("cores, at_once", [(1, 1), (2, 1), (3, 1), (4, 2), (20, 4)])
 def test_timeouts_are_repeated_alone(tmp_path, monkeypatch, cores, at_once):
     """AC-8: the input of each test says how its first attempts end."""
@@ -343,6 +363,7 @@ def test_quick_prompt(tmp_path):
             True,
         ),
         ({}, "```python\ndef f(x):\n    return x\n```\nFor example:\n```\nf(1)\n```", True),
+        ({}, "Use\n```\nf(1)\n```\nwith\n```python\ndef f(x):\n    return x\n```", True),
         ({}, "def f(x):\n    return x", True),
         (
             {"solution": "    return sum(x)\n", "base": [[[1, 2]], [[1, 2]]]},
@@ -458,6 +479,33 @@ def make_run(root: Path, path: Path, answers: dict[str, str], preset: str = QWEN
     return folder.path
 
 
+def make_files_and_run(root: Path, monkeypatch: Any, name: str, code: str) -> Path:
+    """Write files that a part can download, and a run with old grades and this answer."""
+    tasks_of(coding, root / "coding", problem())
+    tasks_of(quick, root / "quick", humaneval("p1"))
+    submissions = [
+        {
+            "question_id": "p1",
+            "output_list": [fenced(answer)],
+            "graded_list": [accepted],
+            "metadata": [json.dumps({"error_code": -2})],
+        }
+        for answer, accepted in ((code, True), ("print(2)", False))
+    ]
+    (root / "submissions").write_text(json.dumps(submissions))
+    monkeypatch.setattr(benchmark, "download_file", partial(find_file, root))
+    path = SCRIPTS / "benchmark_parts" / f"{name}.py"
+    folder = make_run(root, path, {"p1": fenced(code)})
+    (folder / "grades.jsonl").write_text("the old grades\n")
+    return folder
+
+
+def find_file(root: Path, url: str, sha256: str, data: Path) -> Path:
+    if "submissions" in url:
+        return root / "submissions"
+    return root / ("quick" if "HumanEval" in url else "coding") / "problems"
+
+
 @pytest.mark.parametrize("name", ["coding", "coding_quick"])
 @pytest.mark.parametrize(
     "case, reason",
@@ -473,26 +521,7 @@ def test_sandbox_that_does_not_work(tmp_path, monkeypatch, bin_folder, name, cas
 
     ran = tmp_path / "ran"
     code = f"open({str(ran)!r}, 'w')\ndef f(x): return x"
-    files = tmp_path / "files"
-    files.mkdir()
-    tasks_of(coding, files / "coding", problem())
-    tasks_of(quick, files / "quick", humaneval("p1"))
-    submission = {
-        "question_id": "p1",
-        "output_list": [fenced(code)],
-        "graded_list": [True],
-        "metadata": ["{}"],
-    }
-    (files / "submissions").write_text(json.dumps([submission]))
-
-    def download(url: str, sha256: str, data: Path) -> Path:
-        if "submissions" in url:
-            return files / "submissions"
-        return files / ("quick" if "HumanEval" in url else "coding") / "problems"
-
-    monkeypatch.setattr(benchmark, "download_file", download)
-    folder = make_run(tmp_path, SCRIPTS / "benchmark_parts" / f"{name}.py", {"p1": fenced(code)})
-    (folder / "grades.jsonl").write_text("the old grades\n")
+    folder = make_files_and_run(tmp_path, monkeypatch, name, code)
 
     for command in (
         ("grade", folder),
@@ -505,6 +534,53 @@ def test_sandbox_that_does_not_work(tmp_path, monkeypatch, bin_folder, name, cas
         assert len(result.output.splitlines()) == 1
     assert (folder / "grades.jsonl").read_text() == "the old grades\n"
     assert not ran.exists()
+
+
+# Runs the script as a process of its own, with files that are here already.
+WITH_FILES = """
+import sys
+from functools import partial
+from pathlib import Path
+sys.path[:0] = sys.argv[1:3]
+from tests.test_coding import benchmark, find_file
+benchmark.download_file = partial(find_file, Path(sys.argv[3]))
+sys.exit(benchmark.main(sys.argv[4:]))
+"""
+
+
+@needs_bwrap
+@pytest.mark.parametrize("name", ["coding", "coding_quick"])
+@pytest.mark.parametrize(
+    "limits, code",
+    [
+        ({resource.RLIMIT_AS: 2 << 30}, 2),
+        ({resource.RLIMIT_CORE: 0, resource.RLIMIT_NOFILE: 40}, 0),
+    ],
+)
+def test_low_limits_of_the_computer(tmp_path, monkeypatch, name, limits, code):
+    """AC-15: too little memory would make right answers fail, but the others do no harm."""
+    folder = make_files_and_run(tmp_path, monkeypatch, name, "print(1)\ndef f(x): return x")
+
+    def lower_limits() -> None:
+        for kind, value in limits.items():
+            resource.setrlimit(kind, (value, value))
+
+    for command in (("grade", folder), ("check", "--part", name, "--root", tmp_path)):
+        before = (folder / "grades.jsonl").read_text()
+        result = subprocess.run(
+            [sys.executable, "-c", WITH_FILES, SCRIPTS.parent, SCRIPTS, tmp_path, *command],
+            preexec_fn=lower_limits,
+            capture_output=True,
+            text=True,
+            timeout=100,
+        )
+        assert result.returncode == code, result.stdout + result.stderr
+        if code == 2:
+            assert "address space" in result.stdout
+            assert len(result.stdout.splitlines()) == 1
+            assert (folder / "grades.jsonl").read_text() == before == "the old grades\n"
+    if code == 0:
+        assert json.loads((folder / "grades.jsonl").read_text())["correct"] is True
 
 
 # --- check --------------------------------------------------------------------------------------
