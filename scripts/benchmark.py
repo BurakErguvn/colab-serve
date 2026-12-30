@@ -6,11 +6,13 @@ Usage:
     python scripts/benchmark.py grade RUN
     python scripts/benchmark.py report RUN [RUN2]
     python scripts/benchmark.py close RUN
+    python scripts/benchmark.py check --part P [--root DIR]
 
 `run` opens a GPU and spends compute units; the other commands never open one. Exit codes of `run`:
 0 every requested task is answered, 1 stopped early and the same command goes on, 2 refused
 before anything was opened, 3 nobody could confirm that the GPU is closed. `close` also ends a
-`run` that is still going.
+`run` that is still going. `check` tests the grader of a part with answers that are known to be
+right or wrong: 0 it agrees with at least 98% of both, 1 it does not, 2 it could not be tested.
 
 A part is a Python file, `scripts/benchmark_parts/<name>.py` or any path, with
 
@@ -19,6 +21,10 @@ A part is a Python file, `scripts/benchmark_parts/<name>.py` or any path, with
         # {"id": str, "messages": [...]}, optionally "seed": int and "info": JSON for the grader
     def grade(items) -> list[dict]
         # items: [(task, answer)]; returns {"correct": True | False | None, "detail": str} for each
+    def check(download) -> list[dict]  # optional
+        # grades known answers: {"task", "source", "expected": bool, "correct", "detail"} for each
+    def grader() -> str  # optional
+        # what the grades depend on besides the file of the part and "info"
 
 Every GPU belongs to a session: a systemd user unit that runs a colab-serve of its own. Whatever
 happens to this script, `close_session` ends it, or else one of three things that do not need this
@@ -32,6 +38,7 @@ import asyncio
 import collections
 import contextlib
 import fcntl
+import functools
 import hashlib
 import importlib.util
 import itertools
@@ -62,6 +69,9 @@ from colab_serve.colab_driver import PROJECT_REQUIRED, ColabCLIBackend, ColabDri
 from colab_serve.config import GPUTierConfig, Settings, check_llama_cpp_version
 from colab_serve.models import normalize_chat_payload
 from colab_serve.remote_bootstrap import render_bootstrap_script
+
+sys.path.append(str(Path(__file__).resolve().parent))  # for tests, which load this file by its path
+from sandbox import SandboxError
 
 ROOT = Path(__file__).resolve().parent.parent
 PARTS = Path(__file__).resolve().parent / "benchmark_parts"
@@ -100,6 +110,8 @@ RETRY_SECONDS = 10.0
 FAILURES_IN_A_ROW = 5
 CUTS_PER_TASK = 3
 READ_TIMEOUT_SECONDS = 60.0  # colab-serve sends a comment every 10 seconds
+
+CHECK_PERCENT = 98  # of the known answers, about which a grader has to agree
 
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
@@ -365,11 +377,7 @@ def load_part(path: Path) -> ModuleType:
 
 def load_tasks(module: ModuleType, data: Path) -> list[Task]:
     """Return the tasks in the order in which every model gets them."""
-
-    def download(url: str, sha256: str) -> Path:
-        return download_file(url, sha256, data)
-
-    tasks = module.load_tasks(download)
+    tasks = module.load_tasks(functools.partial(download_file, data=data))
     if not (isinstance(module.MAX_TOKENS, int) and module.MAX_TOKENS > 0 and tasks):
         raise ValueError("a part needs tasks and a positive MAX_TOKENS")
     repeated = [i for i, n in collections.Counter(t["id"] for t in tasks).items() if n > 1]
@@ -404,9 +412,10 @@ def download_file(url: str, sha256: str, data: Path) -> Path:
     return path
 
 
-def grader_identity(path: Path, tasks: list[Task]) -> str:
+def grader_identity(path: Path, module: ModuleType, tasks: list[Task]) -> str:
     code = hashlib.sha256(path.read_bytes()).hexdigest()
-    return digest([code, [[task["id"], task.get("info")] for task in tasks]])
+    more = [module.grader()] if hasattr(module, "grader") else []
+    return digest([code, [[task["id"], task.get("info")] for task in tasks], *more])
 
 
 # --- Closing a session ------------------------------------------------------------------------
@@ -1248,7 +1257,7 @@ def command_grade(args: argparse.Namespace) -> int:
             if not (result["correct"] is None or isinstance(result["correct"], bool)):
                 raise ValueError(f"{task['id']}: `correct` is {result['correct']!r}")
             grades[task["id"]] = {"correct": result["correct"], "detail": result.get("detail", "")}
-        identity = grader_identity(path, tasks)
+        identity = grader_identity(path, module, tasks)
         write_file(
             folder.grades_file,
             "".join(
@@ -1263,6 +1272,28 @@ def command_grade(args: argparse.Namespace) -> int:
         say(f"The grader could not decide about {len(undecided)}: {', '.join(undecided)}")
         return 1
     return 0
+
+
+def command_check(args: argparse.Namespace) -> int:
+    module = load_part(find_part(args.part))
+    if not hasattr(module, "check"):
+        raise Refused(f"The part {args.part} has no known answers to check its grader with.")
+    data = args.root.expanduser() / "data"
+    rows = module.check(functools.partial(download_file, data=data))
+    passed = True
+    for expected, name in ((True, "right"), (False, "wrong")):
+        known = [row for row in rows if row["expected"] is expected]
+        agreed = sum(row["correct"] is expected for row in known)
+        say(f"Known to be {name}: {len(known)}. The grader agrees with {agreed}.")
+        passed = passed and bool(known) and 100 * agreed >= CHECK_PERCENT * len(known)
+    for row in rows:
+        if row["correct"] is not row["expected"]:
+            say(
+                f"  {row['task']}, {row['source']}: expected {row['expected']}, "
+                f"got {row['correct']} ({row['detail']})"
+            )
+    say(f"The grader {'passes' if passed else 'fails'}: it needs {CHECK_PERCENT}% of both.")
+    return 0 if passed else 1
 
 
 # --- Reporting --------------------------------------------------------------------------------
@@ -1479,6 +1510,11 @@ def make_parser() -> argparse.ArgumentParser:
     run.add_argument("--root", type=Path, default=default_root(), help="default: %(default)s")
     run.set_defaults(command=command_run)
 
+    check = commands.add_parser("check", help="test the grader of a part with known answers")
+    check.add_argument("--part", required=True, help="name of a part, or path of a .py file")
+    check.add_argument("--root", type=Path, default=default_root(), help="default: %(default)s")
+    check.set_defaults(command=command_check)
+
     grade = commands.add_parser("grade", help="grade the answers of a run")
     report = commands.add_parser("report", help="write the result of a run, or compare two")
     close = commands.add_parser("close", help="close the GPU of a run that was left open")
@@ -1503,6 +1539,9 @@ def main(argv: list[str] | None = None) -> int:
         return args.command(args)
     except Refused as exc:
         say(str(exc))
+        return 2
+    except SandboxError as exc:
+        say(f"The sandbox for code does not work, so nothing was graded: {exc}")
         return 2
     except Stopped as exc:
         say(str(exc))

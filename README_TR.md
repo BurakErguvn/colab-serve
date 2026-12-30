@@ -258,7 +258,7 @@ GPU açılırken `/health`, `/admin/status` ve `colab-serve status` çıktısın
 | `phase` | Ne oluyor | Olağan süre |
 | :--- | :--- | :--- |
 | `checking_sessions` | Önceki çalıştırmadan kalan oturum aranıyor | kısa |
-| `allocating_vm` | Colab'dan GPU isteniyor | sonraki aşamayla birlikte yaklaşık 40 sn; GPU başına en çok 3 dakika |
+| `allocating_vm` | Colab'dan GPU isteniyor | sonraki aşamayla birlikte 40–75 sn; GPU başına en çok 3 dakika |
 | `connecting_vm` | Kurulum betiği yüklenip başlatılıyor | yukarıda |
 | `installing_llama_cpp` | llama.cpp kuruluyor | 10 sn |
 | `downloading_model` | Model indiriliyor | 45–95 sn |

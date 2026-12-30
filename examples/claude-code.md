@@ -29,6 +29,6 @@ They apply only to this one start, so your normal Claude Code keeps its settings
 Good to know:
 
 - **The context is 64K tokens.** Claude Code alone starts with about 12,000. Each MCP server, plugin and long `CLAUDE.md` adds to that, and a setup with many of them does not fit at all. If you see "Prompt is too long" at the start, turn some of them off.
-- **Set the thinking level with `/effort`.** Claude Code sends a level with every request, so model names such as `qwen4-35b-a3b:low` have no effect here.
+- **Set the thinking level with `/effort`.** Claude Code sends a level with every request, so model names such as `qwen4-35b-a3b:low` have no effect here. Choose the level before you start: if you change it in the middle of a conversation, Qwen4 has to read the whole conversation again.
 - **You need a recent llama.cpp**, from 2026-10-21 or later. colab-serve installs the newest one unless you have set `COLAB_SERVE_LLAMA_CPP_VERSION`.
 - Anthropic does not support Claude Code with models other than Claude. Expect features that depend on Claude models to be missing.
