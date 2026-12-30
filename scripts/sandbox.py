@@ -303,6 +303,8 @@ def decode(value: Any, depth: int = 1) -> Any:
             depth <= MAX_DEPTH and len(items) <= MAX_MEMBERS
         ):
             if kind == "dict":
+                if not all(isinstance(pair, list) and len(pair) == 2 for pair in items):
+                    raise ValueError("not the members of a dict")
                 made = {decode(k, depth + 1): decode(v, depth + 1) for k, v in items}
             else:
                 made = (set if kind == "set" else frozenset)(decode(i, depth + 1) for i in items)

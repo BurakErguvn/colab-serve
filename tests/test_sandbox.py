@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import tracemalloc
 from pathlib import Path
 from typing import Any
@@ -546,7 +547,7 @@ def test_results_that_cannot_leave(tmp_path, recursion_limit):
 FORGE = """
 import os
 def f(n):
-    line = (LINE).encode() + b"\\n"
+    line = (LINE).encode(errors="surrogateescape") + b"\\n"
     for fd in range(3, 64):
         try:
             rest = line
@@ -575,6 +576,10 @@ def forge(value: str) -> str:
         '["set", [1, 1]]',
         '["dict", [[1, 1], [1, 2]]]',
         '["dict", [1]]',
+        '["dict", ["ab"]]',
+        '["dict", [{"a": 1, "b": 2}]]',
+        '["dict", [[1, 2, 3]]]',
+        '"\udcff"',  # not UTF-8
         '["int", 5]',
         '["int", "0x5"]',
         '["bytes", "FF"]',
@@ -592,15 +597,31 @@ def test_forged_results(value):
     assert (outcome.problem, outcome.values) == ("unreadable result", [])
 
 
+def test_forged_error():
+    """AC-25: the name of an error ends up in the details of a grade."""
+    code = FORGE.replace("LINE", """'["error", "not a name"]'""")
+    assert execute(code, function="f", calls=("[1]",)).problem == "unreadable result"
+
+
 def in_a_process(function: Any, seconds: float) -> Any:
     """Call a function that may hang where no signal and no timeout reaches it."""
+
+    def send_result() -> None:
+        try:
+            sender.send((function(), ""))
+        except BaseException:
+            sender.send((None, traceback.format_exc()))
+
     context = multiprocessing.get_context("fork")
     receiver, sender = context.Pipe(duplex=False)
-    process = context.Process(target=lambda: sender.send(function()))
+    process = context.Process(target=send_result)
     process.start()
+    sender.close()  # so that the end of the process is noticed, even if it sends nothing
     try:
         assert receiver.poll(seconds), f"nothing after {seconds} seconds"
-        return receiver.recv()
+        result, error = receiver.recv()
+        assert not error, error
+        return result
     finally:
         process.kill()
         process.join()
@@ -624,13 +645,14 @@ def same_hash(count: int) -> str:
     ],
     ids=["dict", "deep dict", "deep list", "no list", "set", "large dict"],
 )
-def test_forged_results_do_not_stop_the_grading(tmp_path, value, expected):
+def test_forged_results_do_not_stop_the_grading(tmp_path, monkeypatch, value, expected):
     """AC-25"""
+    monkeypatch.setattr(coding, "SECONDS", 20.0)  # a slow computer needs time to make the largest
     (task,) = tasks_of(coding, tmp_path, problem(public=[("1", expected)], function="f"))
     (other,) = tasks_of(coding, tmp_path, problem(public=[("1", "1")], function="f"))
     answers = [(task, forge(value)), (other, "def f(n): return n")]
     items = [(task, {"text": f"```\n{code}\n```"}) for task, code in answers]
-    forged, right = in_a_process(lambda: coding.grade(items), 10.0)
+    forged, right = in_a_process(lambda: coding.grade(items), PATIENCE)
     assert forged == {"correct": False, "detail": "test 1 of 1: unreadable result"}
     assert right["correct"] is True
 
